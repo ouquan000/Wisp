@@ -1,0 +1,21 @@
+{
+  "id": "ae",
+  "name": "Adobe After Effects",
+  "version": "2025 (25.5)",
+  "language": "zh-CN",
+  "window_title_keywords": ["After Effects"],
+  "executable": "E:\\ae\\Adobe After Effects 2025\\Support Files\\AfterFX.exe",
+  "quick_search": {
+    "tool": "FX Console",
+    "hotkey": "ctrl+space",
+    "confirm_key": "enter",
+    "hint": "按 Ctrl+Space 唤出 FX Console，粘贴效果名后回车"
+  },
+  "panels": {
+    "effects_controls": "效果控件",
+    "effects_presets": "效果和预设",
+    "project": "项目",
+    "composition": "合成",
+    "timeline": "时间轴"
+  }
+}
