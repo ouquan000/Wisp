@@ -1,0 +1,8 @@
+httpx
+pillow
+numpy
+rapidocr-onnxruntime
+yt-dlp
+mss
+pynput
+pyperclip

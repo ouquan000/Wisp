@@ -1,0 +1,36 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# 本地密钥与个人配置
+.env
+.env.local
+config.local.json
+
+# 运行缓存与大文件（视频、音频、临时截图）
+work/
+cache/
+downloads/
+*.mp4
+*.mkv
+*.flv
+*.webm
+*.m4a
+*.mp3
+*.wav
+*.srt
+*.vtt
+*.ass
+*.tmp
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
