@@ -230,8 +230,16 @@ class NativeBridge:
         return None
 
 
-def _apply_windows_dark_titlebar(window_title: str) -> None:
-    """Request dark title bar on Windows 11 so the window never flashbangs at night."""
+def _ensure_stdio() -> None:
+    """Prevent crashes when launched via pythonw.exe without a console."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _apply_windows_chrome(window_title: str) -> None:
+    """Apply dark title bar and Wisp window icon on Windows 11."""
     if sys.platform != "win32":
         return
     try:
@@ -241,13 +249,24 @@ def _apply_windows_dark_titlebar(window_title: str) -> None:
         if not hwnd:
             return
         value = ctypes.c_int(1)
-        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 20H1+ / Windows 11)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), ctypes.sizeof(value))
+
+        ico_path = Path(__file__).resolve().parent / "assets" / "wisp.ico"
+        if ico_path.exists():
+            # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x10
+            hicon_big = user32.LoadImageW(None, str(ico_path), 1, 32, 32, 0x10)
+            hicon_sm = user32.LoadImageW(None, str(ico_path), 1, 16, 16, 0x10)
+            if hicon_big:
+                user32.SendMessageW(hwnd, 0x0080, 1, hicon_big)  # WM_SETICON ICON_BIG
+            if hicon_sm:
+                user32.SendMessageW(hwnd, 0x0080, 0, hicon_sm)  # WM_SETICON ICON_SMALL
     except Exception:
         pass
 
 
 def main() -> None:
+    _ensure_stdio()
     GUIDES_DIR.mkdir(parents=True, exist_ok=True)
     port = _find_free_port()
     http_app = build_http_app()
@@ -279,7 +298,7 @@ def main() -> None:
     bridge.attach(window)
 
     def on_shown() -> None:
-        _apply_windows_dark_titlebar(title)
+        _apply_windows_chrome(title)
 
     window.events.shown += on_shown
     webview.start(debug=False)
