@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from config import (
+    CONTACT_SHEET_TILE_SIZE,
     DEFAULT_MODEL,
     FALLBACK_VISION_MODEL,
     MAGPIE_API_KEY,
@@ -24,16 +25,62 @@ from core.models import Guide, GuideStep, format_timestamp
 from core.profiles import load_profile
 
 
-def _encode_frame_for_llm(img_path: Path, max_width: int = 1024) -> str:
-    """Resize softly for token efficiency while keeping UI text crisp."""
-    with Image.open(img_path) as img:
-        rgb = img.convert("RGB")
-        if rgb.width > max_width:
-            ratio = max_width / float(rgb.width)
-            rgb = rgb.resize((max_width, int(rgb.height * ratio)), Image.Resampling.LANCZOS)
+def _load_badge_font(size: int = 18) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for path in (
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\arial.ttf",
+    ):
+        if Path(path).exists():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def _build_contact_sheets(
+    frames: list[ExtractedFrame],
+    per_sheet: int = 4,
+) -> list[tuple[str, list[ExtractedFrame]]]:
+    """Stitch up to 4 frames into a crisp 2x2 labeled contact sheet.
+
+    Dramatically speeds up vision API requests (e.g. 24 frames -> 6 images, ~20-35s)
+    while keeping original single frames intact on disk for the workbench UI.
+    """
+    if len(frames) <= 4:
+        # Small video: send individual crisp frames directly
+        sheets: list[tuple[str, list[ExtractedFrame]]] = []
+        for frame in frames:
+            with Image.open(frame.abs_path) as img:
+                rgb = img.convert("RGB")
+                if rgb.width > 1024:
+                    ratio = 1024 / float(rgb.width)
+                    rgb = rgb.resize((1024, int(rgb.height * ratio)), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                rgb.save(buf, format="JPEG", quality=84)
+                sheets.append((base64.b64encode(buf.getvalue()).decode("ascii"), [frame]))
+        return sheets
+
+    tile_w, tile_h = CONTACT_SHEET_TILE_SIZE
+    font = _load_badge_font(18)
+    sheets = []
+    for start in range(0, len(frames), per_sheet):
+        chunk = frames[start : start + per_sheet]
+        cols = 2
+        rows = 2 if len(chunk) > 2 else 1
+        canvas = Image.new("RGB", (cols * tile_w, rows * tile_h), (14, 16, 20))
+        draw = ImageDraw.Draw(canvas)
+        for idx, frame in enumerate(chunk):
+            r, c = divmod(idx, cols)
+            ox, oy = c * tile_w, r * tile_h
+            with Image.open(frame.abs_path) as img:
+                tile = img.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                canvas.paste(tile, (ox, oy))
+            badge = f"{frame.rel_path}  [{frame.timestamp_label}]"
+            draw.rectangle([ox + 6, oy + 6, ox + min(tile_w - 6, 12 + len(badge) * 10), oy + 34], fill=(10, 12, 16))
+            draw.text((ox + 12, oy + 10), badge, fill=(79, 209, 197), font=font)
         buf = BytesIO()
-        rgb.save(buf, format="JPEG", quality=82)
-        return base64.b64encode(buf.getvalue()).decode("ascii")
+        canvas.save(buf, format="JPEG", quality=82)
+        sheets.append((base64.b64encode(buf.getvalue()).decode("ascii"), chunk))
+    return sheets
 
 
 def _build_system_prompt(profile: dict[str, Any]) -> str:
@@ -131,7 +178,7 @@ def _call_vision_model(
         f"{MAGPIE_BASE_URL}/chat/completions",
         headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
         json=payload,
-        timeout=240.0,
+        timeout=65.0,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"模型接口返回 HTTP {resp.status_code}：{resp.text[:300]}")
@@ -157,7 +204,8 @@ def plan_guide(
     sw_name = f"{profile.get('name', 'Software')} {profile.get('version', '')}".strip()
     system_prompt = _build_system_prompt(profile)
 
-    report("planning", 72, f"正在打包 {len(ingest.frames)} 张关键帧与字幕，发送给大肥鱼...")
+    sheets = _build_contact_sheets(ingest.frames)
+    report("planning", 72, f"已将 {len(ingest.frames)} 张关键帧智能拼成 {len(sheets)} 张清晰图，发送给大肥鱼...")
 
     sub_preview = ingest.subtitles_text.strip()
     if len(sub_preview) > 24000:
@@ -169,19 +217,23 @@ def plan_guide(
         f"总时长：{format_timestamp(ingest.duration_sec)}（{ingest.duration_sec:.1f}秒）\n"
         f"字幕来源：{ingest.subtitle_source}\n\n"
         f"【字幕文本】\n{sub_preview or '（无字幕，请完全结合下方带时间戳的关键帧画面拆解步骤）'}\n\n"
-        f"【关键帧列表（共 {len(ingest.frames)} 张，按时间先后排列）】\n"
-        "请仔细阅读每一张截图里的界面、参数、快捷键提示或节点连线，输出严格 JSON："
+        f"【关键帧拼图（共 {len(ingest.frames)} 帧，合并为 {len(sheets)} 张图，每格左上角标有真实 frame_file 路径与时间）】\n"
+        "请按时间顺序仔细阅读每格截图里的界面、插件/效果名、参数数值或快捷键，输出严格 JSON（每步的 frame_file 必须填写对应单格左上角的 frames/frame_xxx.jpg 路径）："
     )
 
     user_content: list[dict[str, Any]] = [{"type": "text", "text": intro_text}]
-    for frame in ingest.frames:
-        b64 = _encode_frame_for_llm(frame.abs_path)
-        user_content.append(
-            {
-                "type": "text",
-                "text": f"截图文件: {frame.rel_path} | 时间: {frame.timestamp_label} ({frame.timestamp_sec}s)",
-            }
-        )
+    for s_idx, (b64, chunk) in enumerate(sheets, start=1):
+        slot_names = ("左上", "右上", "左下", "右下")
+        if len(chunk) == 1:
+            f0 = chunk[0]
+            caption = f"截图 {s_idx}: {f0.rel_path} | 时间: {f0.timestamp_label} ({f0.timestamp_sec}s)"
+        else:
+            desc = "；".join(
+                f"{slot_names[i]}={f.rel_path}({f.timestamp_label})"
+                for i, f in enumerate(chunk)
+            )
+            caption = f"2x2 拼图 {s_idx}（{desc}）"
+        user_content.append({"type": "text", "text": caption})
         user_content.append(
             {
                 "type": "image_url",

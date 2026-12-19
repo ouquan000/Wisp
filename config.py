@@ -21,9 +21,10 @@ FALLBACK_VISION_MODEL = "wb-panel/cn:glm-5.3-flash"
 PREFERRED_BROWSER = "edge"
 FALLBACK_BROWSERS = ("edge", "chrome", "firefox")
 
-# 关键帧抽帧默认参数（针对 1~5 分钟教程优化）
+# 关键帧抽帧默认参数（16 帧拼成 4 张 2x2 清晰图，大肥鱼实测 ~20~35s 稳定出稿）
 MAX_VIDEO_HEIGHT = 720
-MAX_KEYFRAMES_FOR_LLM = 28
+MAX_KEYFRAMES_FOR_LLM = 16
+CONTACT_SHEET_TILE_SIZE = (720, 405)
 FRAME_JPEG_QUALITY = 84
 
 # 本地 RapidOCR 调优参数（局部小图 ~127ms）
