@@ -3,6 +3,7 @@
   "name": "Adobe After Effects",
   "version": "2025 (25.5)",
   "language": "zh-CN",
+  "accent": "#4FD1C5",
   "window_title_keywords": ["After Effects"],
   "executable": "E:\\ae\\Adobe After Effects 2025\\Support Files\\AfterFX.exe",
   "quick_search": {
@@ -17,5 +18,10 @@
     "project": "项目",
     "composition": "合成",
     "timeline": "时间轴"
-  }
+  },
+  "planner_notes": [
+    "添加效果优先标注为 quick_search（通过 FX Console 搜索效果名），同时给出中英文常见名。",
+    "重点记录效果控件里的具体参数名称与数值（如模糊度、发光半径、混合模式、关键帧数值）。",
+    "常见操作快捷键（如 Ctrl+Y 新建固态层、P/S/R/T/U 展开属性、Ctrl+D 复制图层）优先标为 hotkey。"
+  ]
 }

@@ -1,0 +1,26 @@
+{
+  "id": "houdini",
+  "name": "SideFX Houdini",
+  "version": "20.x",
+  "language": "en-US",
+  "accent": "#FC8181",
+  "window_title_keywords": ["Houdini"],
+  "executable": "",
+  "quick_search": {
+    "tool": "Tab Menu",
+    "hotkey": "tab",
+    "confirm_key": "enter",
+    "hint": "在节点视口按 Tab 呼出菜单，输入节点名后回车放置"
+  },
+  "panels": {
+    "network_view": "Network View",
+    "parameters": "Parameters",
+    "scene_view": "Scene View",
+    "geometry_spreadsheet": "Geometry Spreadsheet"
+  },
+  "planner_notes": [
+    "创建 SOP/DOP/VOP/LOP 节点统一标注为 quick_search（通过 Tab 菜单搜索节点名，如 scatter、copytopoints、attribwrangle）。",
+    "务必写清节点上下游连线端口（如输入口 0 接几何体，输入口 1 接目标点）以及蓝灯（Display Flag）位置。",
+    "若出现 VEX 代码或通道表达式（如 @P.y、chf()），完整抄录在 params 或 instruction 中，看不清时必须标记 needs_review。"
+  ]
+}

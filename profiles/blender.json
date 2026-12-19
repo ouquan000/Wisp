@@ -1,0 +1,28 @@
+{
+  "id": "blender",
+  "name": "Blender",
+  "version": "4.x",
+  "language": "zh-CN / en-US",
+  "accent": "#F6AD55",
+  "window_title_keywords": ["Blender"],
+  "executable": "",
+  "quick_search": {
+    "tool": "Operator Search",
+    "hotkey": "f3",
+    "confirm_key": "enter",
+    "hint": "按 F3 打开命令搜索，输入命令名后回车"
+  },
+  "panels": {
+    "viewport": "3D 视口",
+    "outliner": "大纲视图",
+    "properties": "属性面板",
+    "shader_editor": "着色器编辑器",
+    "geometry_nodes": "几何节点",
+    "timeline": "时间线"
+  },
+  "planner_notes": [
+    "Blender 高频依赖快捷键（G/R/S、Tab、Shift+A、Ctrl+A、Ctrl+B、E、I），优先标注为 hotkey。",
+    "添加修改器、着色器或几何节点时，标注精确节点名称及关键连线关系（从哪个输出连到哪个输入）。",
+    "3D 视口中的选点/选边/拖拽形态难以靠固定按钮定位，归类为 hint 并保留原视频截图。"
+  ]
+}

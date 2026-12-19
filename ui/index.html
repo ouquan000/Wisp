@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wisp · 教程备课工作台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧：品牌 + 卡带 + 书架 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="wisp-orb"></span>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">Wisp</span>
+          <span class="brand-ver">v0.1.0</span>
+        </div>
+      </div>
+
+      <section class="sidebar-block" aria-label="目标软件卡带">
+        <div class="block-label">软件卡带</div>
+        <div id="profile-pills" class="profile-pills"></div>
+      </section>
+
+      <section class="sidebar-block bookshelf-block" aria-label="我的攻略书架">
+        <div class="block-header">
+          <span class="block-label">攻略书架</span>
+          <span id="guide-count" class="count-chip">0</span>
+        </div>
+        <div id="guide-list" class="guide-list"></div>
+      </section>
+
+      <footer class="sidebar-footer">
+        <div id="gateway-status" class="status-pill" title="本地 magpie 模型网关状态">
+          <span class="status-dot"></span>
+          <span class="status-text">检查模型网关...</span>
+        </div>
+        <button id="btn-open-root" class="icon-btn" title="打开本地 guides 文件夹" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+          </svg>
+        </button>
+      </footer>
+    </aside>
+
+    <!-- 右侧：导入栏 + 图文笔记审稿区 -->
+    <main class="workspace">
+      <header class="import-dock">
+        <div class="import-row">
+          <div class="input-wrap">
+            <svg class="input-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+            </svg>
+            <input
+              id="source-input"
+              type="text"
+              placeholder="粘贴 B 站视频链接、BV 号，或拖入/选择本地教程视频..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-pick-file" class="inline-ghost-btn" type="button" title="选择本地视频文件">
+              本地文件
+            </button>
+          </div>
+
+          <label class="cookie-toggle" title="自动读取本机 Edge 登录态以获取更高画质和 B 站 AI 字幕">
+            <input id="chk-cookies" type="checkbox" checked />
+            <span>借用 Edge 登录态</span>
+          </label>
+
+          <button id="btn-import" class="primary-btn" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="6 3 20 12 6 21 6 3"/>
+            </svg>
+            <span>开始备课</span>
+          </button>
+        </div>
+
+        <!-- 实时备课进度条 -->
+        <div id="progress-panel" class="progress-panel hidden" role="status" aria-live="polite">
+          <div class="progress-meta">
+            <span id="progress-stage" class="progress-stage">准备中</span>
+            <span id="progress-msg" class="progress-msg"></span>
+            <span id="progress-pct" class="progress-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="error-banner" class="error-banner hidden" role="alert">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="8" x2="12" y2="12"/>
+            <line x1="12" y1="16" x2="12.01" y2="16"/>
+          </svg>
+          <span id="error-text"></span>
+          <button id="btn-close-error" class="icon-btn sm" type="button" aria-label="关闭错误提示">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主内容区：空状态 / 笔记审稿视图 -->
+      <section id="content-scroll" class="content-scroll">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-orb" aria-hidden="true"></div>
+          <h1>把 B 站教程拆成能核对的图文笔记</h1>
+          <p class="empty-lead">
+            在上方贴一条 1~5 分钟的 AE / Blender / Houdini 教学链接。Wisp 会在本机抓字幕、抽高清关键帧，交给大肥鱼写出一份每步带原图与时间戳的透明笔记。
+          </p>
+          <div class="flow-strip">
+            <div class="flow-item">
+              <span class="flow-num">1</span>
+              <div>
+                <strong>抓视频与字幕</strong>
+                <span>本机 yt-dlp + FFmpeg 自动抽帧</span>
+              </div>
+            </div>
+            <div class="flow-item">
+              <span class="flow-num">2</span>
+              <div>
+                <strong>大肥鱼看图拆步</strong>
+                <span>看不清的数值强制标为待核对</span>
+              </div>
+            </div>
+            <div class="flow-item">
+              <span class="flow-num">3</span>
+              <div>
+                <strong>人先审稿再带路</strong>
+                <span>随时微调参数，同步写入 JSON/MD</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <article id="guide-view" class="guide-view hidden">
+          <header class="guide-header">
+            <div class="guide-title-row">
+              <h1 id="gv-title"></h1>
+              <div class="guide-actions">
+                <button id="btn-filter-review" class="ghost-btn" type="button">
+                  只看待核对
+                </button>
+                <button id="btn-open-folder" class="ghost-btn" type="button">
+                  打开文件夹
+                </button>
+                <button id="btn-open-source" class="ghost-btn" type="button">
+                  原视频
+                </button>
+                <button id="btn-start-wisp" class="ghost-btn muted-action" type="button" disabled title="Step 2 (v0.2.0) 将上线透明穿透小光灵悬浮引导">
+                  召唤小光灵 · v0.2
+                </button>
+                <button id="btn-delete-guide" class="icon-btn danger" type="button" title="删除这份攻略">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="3 6 5 6 21 6"/>
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                    <path d="M10 11v6"/><path d="M14 11v6"/>
+                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div id="gv-meta" class="guide-meta"></div>
+            <p id="gv-summary" class="guide-summary"></p>
+            <div id="gv-warnings" class="notice-stack"></div>
+            <div id="gv-prereqs" class="prereq-strip hidden"></div>
+          </header>
+
+          <div id="gv-steps" class="steps-list"></div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- 原视频截图放大灯箱 -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="原视频截图预览">
+    <div class="lightbox-bar">
+      <span id="lb-caption" class="lb-caption"></span>
+      <div class="lb-controls">
+        <button id="lb-prev" class="ghost-btn sm" type="button">上一张</button>
+        <button id="lb-next" class="ghost-btn sm" type="button">下一张</button>
+        <button id="lb-close" class="ghost-btn sm" type="button">关闭 (Esc)</button>
+      </div>
+    </div>
+    <div class="lightbox-stage">
+      <img id="lb-img" alt="关键帧大图" />
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="/api.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

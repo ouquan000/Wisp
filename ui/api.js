@@ -1,0 +1,55 @@
+/**
+ * Thin frontend-to-backend bridge.
+ * All UI calls pass through window.wispApi so swapping the shell
+ * (e.g. pywebview -> Tauri 2) only requires changing this file.
+ */
+(function () {
+  async function request(path, options = {}) {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+    }
+    return data;
+  }
+
+  window.wispApi = {
+    getHealth: () => request("/api/health"),
+    listProfiles: () => request("/api/profiles"),
+    listGuides: () => request("/api/guides"),
+    getGuide: (guideId) => request(`/api/guides/${encodeURIComponent(guideId)}`),
+    deleteGuide: (guideId) =>
+      request(`/api/guides/${encodeURIComponent(guideId)}`, { method: "DELETE" }),
+    updateStep: (guideId, stepIndex, patch) =>
+      request(`/api/guides/${encodeURIComponent(guideId)}/steps/${stepIndex}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }),
+    startImport: (payload) =>
+      request("/api/import", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    getJobStatus: (jobId) => request(`/api/jobs/${encodeURIComponent(jobId)}`),
+    openGuideFolder: (guideId) =>
+      request(`/api/open-folder${guideId ? `?guide_id=${encodeURIComponent(guideId)}` : ""}`, {
+        method: "POST",
+      }),
+    openExternalUrl: (url) =>
+      request("/api/open-url", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      }),
+    pickLocalVideo: async () => {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_video_file) {
+        return await window.pywebview.api.pick_video_file();
+      }
+      return null;
+    },
+    frameUrl: (guideId, frameRelPath) =>
+      `/guide-files/${encodeURIComponent(guideId)}/${frameRelPath.replace(/^\/+/, "")}`,
+  };
+})();

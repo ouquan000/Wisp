@@ -20,20 +20,28 @@
 只在 `main` 分支小步提交，每个里程碑打一个 `git tag` 当作游戏存档点：
 
 - `v0.0.1`（Step 0 · 已完成）：骨架搭建 + `magpie` 视觉体检 + 本地 OCR 调优测速 + `profiles/ae.json`
-- `v0.1.0`（Step 1）：B 站链接 → 自动导出带截图的中文攻略 JSON + 可读预览（告别手动记笔记）
+- `v0.1.0`（Step 1 · 已完成）：深色护眼 Wisp 桌面工作台（`pywebview`）+ B 站/本地视频抓取抽帧 + 大肥鱼跨软件拆解（AE / Blender / Houdini 卡带）+ 图文审稿/原图放大/行内微调同步写入 `guide.json` 与 `guide.md`
 - `v0.2.0`（Step 2）：透明穿透悬浮窗（永不抢焦点）+ 呼吸发光框 + 发光键帽 + 快捷搜索提示 + 局部 OCR
 - `v0.3.0`（Step 3）：真实 AE 2025 教程手感调优 + 高频图标库 + 按住一键压暗聚光灯
-- `v0.4.0`（以后）：Blender / Houdini 卡带、点中框自动推进、一键导出为 MagicDream `.mdpack` 节点
+- `v0.4.0`（以后）：Blender / Houdini 卡带深化、点中框自动推进、一键导出为 MagicDream `.mdpack` 节点
 
 常用回档命令：
 ```powershell
 git tag                  # 查看所有存档点
-git checkout v0.0.1      # 回到某个存档点查看
+git checkout v0.1.0      # 回到某个存档点查看
 ```
 
 ## 快速命令
 
 ```powershell
+# 方式 1：直接双击根目录的 启动Wisp.vbs（无黑框启动深色桌面工作台）
+
+# 方式 2：命令行启动桌面工作台
+.\.venv\Scripts\python.exe app.py
+
+# 方式 3：命令行单次导入 B 站或本地视频
+.\.venv\Scripts\python.exe scripts\import_bilibili.py <B站链接或BV号> --profile ae
+
 # 运行 Step 0 视觉与 OCR 体检
 .\.venv\Scripts\python.exe scripts\test_vision.py
 ```
