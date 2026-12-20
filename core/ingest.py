@@ -10,17 +10,22 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qs, urlparse
 
 from config import (
     FRAME_JPEG_QUALITY,
-    MAX_KEYFRAMES_FOR_LLM,
+    LONG_VIDEO_THRESHOLD_SEC,
+    MAX_KEYFRAMES_LONG,
+    MAX_KEYFRAMES_SHORT,
     MAX_VIDEO_HEIGHT,
     PREFERRED_BROWSER,
     ROOT_DIR,
     WORK_DIR,
 )
+from core.frame_ocr import extract_frames_panel_ocr, extract_hardcoded_subtitles
 from core.guide_store import guide_dir, sanitize_guide_id
 from core.models import format_timestamp
+from core.profiles import load_profile
 
 ProgressCallback = Callable[[str, int, str], None]
 
@@ -49,8 +54,10 @@ class IngestResult:
     subtitle_source: str
     subtitles_text: str
     frames: list[ExtractedFrame] = field(default_factory=list)
+    frame_ocr: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     guide_folder: Path = field(default_factory=Path)
+    staging_frames_dir: Path | None = None
 
 
 def _yt_dlp_exe() -> str:
@@ -79,6 +86,51 @@ def _ffprobe_exe() -> str:
     if sibling.exists():
         return str(sibling)
     return "ffprobe"
+
+
+def _extract_part_number(url: str) -> int | None:
+    """Extract Bilibili multi-part index (?p=2) if present."""
+    try:
+        qs = parse_qs(urlparse(url).query)
+        p_vals = qs.get("p")
+        if p_vals:
+            p = int(p_vals[0])
+            if p >= 1:
+                return p
+    except Exception:
+        pass
+    m = re.search(r"_p(\d+)\b", url)
+    if m:
+        try:
+            return max(1, int(m.group(1)))
+        except ValueError:
+            pass
+    return None
+
+
+def _clean_bilibili_url(url: str, bvid: str | None, part: int | None) -> str:
+    """Strip noisy mobile share tracking query params while preserving BV id and part."""
+    if not bvid:
+        return url
+    base = f"https://www.bilibili.com/video/{bvid}"
+    if part and part > 1:
+        return f"{base}?p={part}"
+    return base
+
+
+def _find_cached_video(dl_dir: Path) -> Path | None:
+    if not dl_dir.exists():
+        return None
+    video_candidates = [
+        p
+        for p in dl_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in (".mp4", ".mkv", ".webm", ".flv")
+        and p.stat().st_size > 100 * 1024
+    ]
+    if not video_candidates:
+        return None
+    return max(video_candidates, key=lambda p: p.stat().st_size)
 
 
 def normalize_source_input(raw_input: str) -> tuple[str, bool]:
@@ -249,18 +301,26 @@ def _extract_keyframes(
     video_path: Path,
     duration_sec: float,
     frames_dir: Path,
-    max_frames: int = MAX_KEYFRAMES_FOR_LLM,
+    max_frames: int | None = None,
 ) -> list[ExtractedFrame]:
     """Extract scene-change + steady-interval keyframes in a single fast ffmpeg pass."""
+    if max_frames is None:
+        max_frames = (
+            MAX_KEYFRAMES_LONG
+            if duration_sec > LONG_VIDEO_THRESHOLD_SEC
+            else MAX_KEYFRAMES_SHORT
+        )
     frames_dir.mkdir(parents=True, exist_ok=True)
     # Remove stale frames if re-importing the same video
     for old in frames_dir.glob("frame_*.jpg"):
         old.unlink(missing_ok=True)
+    for old_raw in frames_dir.glob("raw_*.jpg"):
+        old_raw.unlink(missing_ok=True)
 
-    # Tune intervals for 1~5 min creative tutorials
+    # Tune intervals for 1~5 min short tutorials and 5~12 min long tutorials
     dur = max(10.0, duration_sec)
-    target_uniform = min(max_frames - 4, max(10, int(dur // 8)))
-    max_gap = max(4.0, min(14.0, dur / max(1, target_uniform)))
+    target_uniform = min(max_frames - 3, max(10, int(dur // 12)))
+    max_gap = max(4.0, min(22.0, dur / max(1, target_uniform)))
     min_gap = max(2.0, max_gap * 0.35)
 
     temp_pattern = frames_dir / "raw_%04d.jpg"
@@ -406,15 +466,18 @@ def ingest_video(
     raw_source: str,
     browser: str = PREFERRED_BROWSER,
     use_cookies: bool = True,
+    profile_id: str | None = None,
+    force_redownload: bool = False,
     progress_cb: ProgressCallback | None = None,
 ) -> IngestResult:
-    """Download Bilibili video (or load local file), grab subtitles, and extract keyframes."""
+    """Download Bilibili video (or load local file), grab subtitles, extract keyframes & panel OCR."""
 
     def report(stage: str, pct: int, msg: str) -> None:
         if progress_cb:
             progress_cb(stage, pct, msg)
 
     source, is_local = normalize_source_input(raw_source)
+    profile = load_profile(profile_id)
     warnings: list[str] = []
 
     if is_local:
@@ -425,22 +488,39 @@ def ingest_video(
         duration_sec = _probe_duration(video_path)
         subtitle_source = "none"
         subtitles_text = ""
-        report("download", 30, f"已载入本地视频：{video_path.name}")
+        report("download", 32, f"已载入本地视频：{video_path.name}")
     else:
         bv_match = BVID_RE.search(source)
-        temp_key = bv_match.group(1) if bv_match else "dl_tmp"
+        part_num = _extract_part_number(source)
+        bvid = bv_match.group(1) if bv_match else None
+        if bvid:
+            temp_key = f"{bvid}_p{part_num}" if (part_num and part_num > 1) else bvid
+        else:
+            temp_key = "dl_tmp"
+
         dl_dir = WORK_DIR / "downloads" / sanitize_guide_id(temp_key)
-        if dl_dir.exists():
-            shutil.rmtree(dl_dir, ignore_errors=True)
-        dl_dir.mkdir(parents=True, exist_ok=True)
+        cached_video = None if force_redownload else _find_cached_video(dl_dir)
 
-        report("download", 12, "正在通过 yt-dlp 拉取视频与字幕...")
-        res, dl_warnings = _download_with_ytdlp(source, dl_dir, browser=browser, use_cookies=use_cookies)
-        warnings.extend(dl_warnings)
+        if cached_video is not None and bvid:
+            report("download", 24, f"命中本机视频缓存，跳过重复下载：{cached_video.name}")
+            video_path = cached_video
+        else:
+            if dl_dir.exists():
+                shutil.rmtree(dl_dir, ignore_errors=True)
+            dl_dir.mkdir(parents=True, exist_ok=True)
 
-        if res.returncode != 0:
-            err_msg = (res.stderr or res.stdout or "未知下载错误").strip()
-            raise RuntimeError(f"视频下载失败：\n{err_msg[-500:]}")
+            report("download", 12, "正在通过 yt-dlp 拉取视频与字幕...")
+            res, dl_warnings = _download_with_ytdlp(source, dl_dir, browser=browser, use_cookies=use_cookies)
+            warnings.extend(dl_warnings)
+
+            if res.returncode != 0:
+                err_msg = (res.stderr or res.stdout or "未知下载错误").strip()
+                raise RuntimeError(f"视频下载失败：\n{err_msg[-500:]}")
+
+            video_path_found = _find_cached_video(dl_dir)
+            if video_path_found is None:
+                raise RuntimeError("视频下载完成，但未找到视频文件。")
+            video_path = video_path_found
 
         info_files = list(dl_dir.glob("*.info.json"))
         info: dict = {}
@@ -450,43 +530,73 @@ def ingest_video(
             except Exception:
                 info = {}
 
-        raw_id = str(info.get("id") or (bv_match.group(1) if bv_match else "bili_video"))
-        # Strip _p1 suffix if clean BV id exists
-        bv_in_info = BVID_RE.search(raw_id) or BVID_RE.search(str(info.get("webpage_url", "")))
-        guide_id = sanitize_guide_id(bv_in_info.group(1) if bv_in_info else raw_id)
-        title = str(info.get("title") or guide_id).strip()
-        uploader = str(info.get("uploader") or info.get("channel") or "").strip()
-        source = str(info.get("webpage_url") or source).strip()
+        raw_id = str(info.get("id") or (bvid if bvid else "bili_video"))
+        bv_in_info = BVID_RE.search(raw_id) or BVID_RE.search(str(info.get("webpage_url", ""))) or bv_match
+        resolved_bvid = bv_in_info.group(1) if bv_in_info else None
+        resolved_part = part_num or _extract_part_number(raw_id) or _extract_part_number(str(info.get("webpage_url", "")))
 
-        video_candidates = [
-            p
-            for p in dl_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".webm", ".flv")
-        ]
-        if not video_candidates:
-            raise RuntimeError("视频下载完成，但未找到视频文件。")
-        video_path = max(video_candidates, key=lambda p: p.stat().st_size)
+        if resolved_bvid:
+            gid_base = f"{resolved_bvid}_p{resolved_part}" if (resolved_part and resolved_part > 1) else resolved_bvid
+            guide_id = sanitize_guide_id(gid_base)
+        else:
+            guide_id = sanitize_guide_id(raw_id)
+
+        title = str(info.get("title") or guide_id).strip()
+        if resolved_part and resolved_part > 1 and f"P{resolved_part}" not in title.upper():
+            title = f"{title} (P{resolved_part})"
+        uploader = str(info.get("uploader") or info.get("channel") or "").strip()
+        raw_web_url = str(info.get("webpage_url") or source).strip()
+        source = _clean_bilibili_url(raw_web_url, resolved_bvid, resolved_part)
 
         duration_sec = float(info.get("duration") or 0.0) or _probe_duration(video_path)
         subtitle_source, subtitles_text = _pick_best_subtitle(dl_dir)
-        if not subtitles_text:
-            warnings.append("未抓到官方或 AI 字幕，大肥鱼将纯靠视频关键帧画面拆解步骤，建议重点核对标黄步骤。")
-        report("download", 38, f"视频已就绪（{format_timestamp(duration_sec)}），字幕：{subtitle_source}")
+        report("download", 38, f"视频已就绪（{format_timestamp(duration_sec)}），外挂字幕：{subtitle_source}")
 
     gdir = guide_dir(guide_id)
     gdir.mkdir(parents=True, exist_ok=True)
-    frames_dir = gdir / "frames"
+    # If an existing guide.json is already present, stage new frames separately so
+    # an interrupted/failed planner call never destroys the existing guide's screenshots.
+    has_existing_guide = (gdir / "guide.json").exists()
+    frames_dir = (gdir / "_frames_staging") if has_existing_guide else (gdir / "frames")
+    staging_dir = frames_dir if has_existing_guide else None
+
+    # Fallback: extract burned-in bottom subtitles locally via RapidOCR when external subs are absent
+    if not subtitles_text:
+        hard_subs = extract_hardcoded_subtitles(
+            video_path=video_path,
+            duration_sec=duration_sec,
+            profile=profile,
+            temp_dir=WORK_DIR / "tmp_ocr" / guide_id,
+            ffmpeg_exe=_ffmpeg_exe(),
+            progress_cb=progress_cb,
+        )
+        if hard_subs:
+            subtitles_text = hard_subs
+            subtitle_source = "画面硬字幕 (本地OCR)"
+            report("subtitles", 51, f"已通过本地识字提取到 {len(hard_subs.splitlines())} 条画面硬字幕")
+        else:
+            warnings.append("未抓到外挂字幕且画面未检出连续硬字幕，大肥鱼将纯靠关键帧与面板识字拆解，建议核对标黄步骤。")
 
     # Persist raw subtitles for transparency & debugging
     sub_file = gdir / "subtitles.txt"
     sub_file.write_text(
-        subtitles_text or "(本视频未提取到字幕，仅使用关键帧画面拆解)",
+        subtitles_text or "(本视频未提取到字幕，仅使用关键帧画面与面板识字拆解)",
         encoding="utf-8",
     )
 
-    report("keyframes", 52, "正在用 FFmpeg 智能抽取操作关键帧...")
+    report("keyframes", 54, "正在用 FFmpeg 智能抽取操作关键帧...")
     frames = _extract_keyframes(video_path, duration_sec, frames_dir)
-    report("keyframes", 66, f"已抽取 {len(frames)} 张高清关键帧，准备交给大肥鱼备课...")
+    report("keyframes", 61, f"已抽取 {len(frames)} 张高清关键帧，开始本地参数面板识字...")
+
+    frame_ocr = extract_frames_panel_ocr(frames, profile=profile, progress_cb=progress_cb)
+    if frame_ocr:
+        ocr_dump = []
+        for f in frames:
+            txt = frame_ocr.get(f.rel_path, "")
+            if txt:
+                ocr_dump.append(f"=== {f.rel_path} [{f.timestamp_label}] ===\n{txt}")
+        if ocr_dump:
+            (gdir / "panel_ocr.txt").write_text("\n\n".join(ocr_dump) + "\n", encoding="utf-8")
 
     return IngestResult(
         guide_id=guide_id,
@@ -497,6 +607,8 @@ def ingest_video(
         subtitle_source=subtitle_source,
         subtitles_text=subtitles_text,
         frames=frames,
+        frame_ocr=frame_ocr,
         warnings=warnings,
         guide_folder=gdir,
+        staging_frames_dir=staging_dir,
     )

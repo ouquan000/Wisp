@@ -166,12 +166,12 @@ def test_magpie_vision(img_path: Path) -> None:
 
     t0 = time.perf_counter()
     try:
-        resp = httpx.post(
-            f"{MAGPIE_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
-            json=payload,
-            timeout=60,
-        )
+        with httpx.Client(trust_env=False, timeout=60.0) as client:
+            resp = client.post(
+                f"{MAGPIE_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
+                json=payload,
+            )
         dt = (time.perf_counter() - t0) * 1000
         print(f"HTTP {resp.status_code} | 耗时: {dt:.0f} ms")
         if resp.status_code != 200:

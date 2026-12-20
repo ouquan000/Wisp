@@ -20,6 +20,11 @@
     "geometry_nodes": "几何节点",
     "timeline": "时间线"
   },
+  "ocr_regions": {
+    "param_panel": [0.68, 0.05, 1.0, 0.92],
+    "subtitle_bar": [0.10, 0.78, 0.90, 0.96],
+    "enhance_dark_blue": false
+  },
   "planner_notes": [
     "Blender 高频依赖快捷键（G/R/S、Tab、Shift+A、Ctrl+A、Ctrl+B、E、I），优先标注为 hotkey。",
     "添加修改器、着色器或几何节点时，标注精确节点名称及关键连线关系（从哪个输出连到哪个输入）。",

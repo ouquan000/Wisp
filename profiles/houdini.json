@@ -18,6 +18,11 @@
     "scene_view": "Scene View",
     "geometry_spreadsheet": "Geometry Spreadsheet"
   },
+  "ocr_regions": {
+    "param_panel": [0.55, 0.04, 1.0, 0.56],
+    "subtitle_bar": [0.10, 0.78, 0.90, 0.96],
+    "enhance_dark_blue": false
+  },
   "planner_notes": [
     "创建 SOP/DOP/VOP/LOP 节点统一标注为 quick_search（通过 Tab 菜单搜索节点名，如 scatter、copytopoints、attribwrangle）。",
     "务必写清节点上下游连线端口（如输入口 0 接几何体，输入口 1 接目标点）以及蓝灯（Display Flag）位置。",

@@ -5,12 +5,14 @@ from __future__ import annotations
 import ctypes
 import os
 import socket
+from socketserver import ThreadingMixIn
 import sys
 import threading
 import uuid
 import webbrowser
 from pathlib import Path
 from typing import Any
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import bottle
 import httpx
@@ -26,7 +28,9 @@ from config import (
 )
 from core.guide_store import (
     delete_guide,
+    delete_step,
     guide_dir,
+    list_guide_frames,
     list_guides,
     load_guide,
     update_step,
@@ -60,6 +64,7 @@ def _run_import_job(job_id: str, source: str, profile_id: str, use_cookies: bool
             raw_source=source,
             browser=PREFERRED_BROWSER,
             use_cookies=use_cookies,
+            profile_id=profile_id,
             progress_cb=on_progress,
         )
         guide = plan_guide(ingest, profile_id=profile_id, progress_cb=on_progress)
@@ -102,11 +107,11 @@ def build_http_app() -> bottle.Bottle:
         magpie_online = False
         model_count = 0
         try:
-            r = httpx.get(
-                f"{MAGPIE_BASE_URL}/models",
-                headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
-                timeout=2.5,
-            )
+            with httpx.Client(trust_env=False, timeout=2.5) as client:
+                r = client.get(
+                    f"{MAGPIE_BASE_URL}/models",
+                    headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
+                )
             if r.status_code == 200:
                 data = r.json()
                 model_count = len(data.get("data") or [])
@@ -153,6 +158,19 @@ def build_http_app() -> bottle.Bottle:
         except (FileNotFoundError, KeyError) as exc:
             bottle.response.status = 404
             return {"error": str(exc)}
+
+    @app.delete("/api/guides/<guide_id>/steps/<step_index:int>")
+    def api_delete_step(guide_id: str, step_index: int):
+        try:
+            updated = delete_step(guide_id, step_index)
+            return updated.to_dict()
+        except (FileNotFoundError, KeyError) as exc:
+            bottle.response.status = 404
+            return {"error": str(exc)}
+
+    @app.get("/api/guides/<guide_id>/frames")
+    def api_guide_frames(guide_id: str):
+        return {"frames": list_guide_frames(guide_id)}
 
     @app.post("/api/import")
     def api_import():
@@ -265,6 +283,26 @@ def _apply_windows_chrome(window_title: str) -> None:
         pass
 
 
+class _QuietWSGIHandler(WSGIRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+
+class _ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+def _serve_http(http_app: bottle.Bottle, host: str, port: int) -> None:
+    httpd = make_server(
+        host,
+        port,
+        http_app,
+        server_class=_ThreadingWSGIServer,
+        handler_class=_QuietWSGIHandler,
+    )
+    httpd.serve_forever()
+
+
 def main() -> None:
     _ensure_stdio()
     GUIDES_DIR.mkdir(parents=True, exist_ok=True)
@@ -272,14 +310,8 @@ def main() -> None:
     http_app = build_http_app()
 
     server_thread = threading.Thread(
-        target=bottle.run,
-        kwargs={
-            "app": http_app,
-            "host": "127.0.0.1",
-            "port": port,
-            "quiet": True,
-            "reloader": False,
-        },
+        target=_serve_http,
+        args=(http_app, "127.0.0.1", port),
         daemon=True,
     )
     server_thread.start()

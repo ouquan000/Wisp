@@ -19,6 +19,11 @@
     "composition": "合成",
     "timeline": "时间轴"
   },
+  "ocr_regions": {
+    "param_panel": [0.0, 0.04, 0.36, 0.72],
+    "subtitle_bar": [0.12, 0.81, 0.88, 0.95],
+    "enhance_dark_blue": true
+  },
   "planner_notes": [
     "添加效果优先标注为 quick_search（通过 FX Console 搜索效果名），同时给出中英文常见名。",
     "重点记录效果控件里的具体参数名称与数值（如模糊度、发光半径、混合模式、关键帧数值）。",

@@ -20,6 +20,7 @@ def main() -> int:
     parser.add_argument("--profile", default=DEFAULT_PROFILE, help="软件卡带 (ae / blender / houdini)")
     parser.add_argument("--browser", default=PREFERRED_BROWSER, help="借用登录态的浏览器 (edge / chrome)")
     parser.add_argument("--no-cookies", action="store_true", help="不读取浏览器登录态")
+    parser.add_argument("--force-redownload", action="store_true", help="忽略本机视频缓存重新下载")
     args = parser.parse_args()
 
     def on_progress(stage: str, pct: int, msg: str) -> None:
@@ -29,6 +30,8 @@ def main() -> int:
         args.source,
         browser=args.browser,
         use_cookies=not args.no_cookies,
+        profile_id=args.profile,
+        force_redownload=args.force_redownload,
         progress_cb=on_progress,
     )
     guide = plan_guide(ingest, profile_id=args.profile, progress_cb=on_progress)

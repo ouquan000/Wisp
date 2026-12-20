@@ -10,7 +10,9 @@
   const STAGE_LABELS = {
     queued: "排队中",
     download: "抓取视频与字幕",
+    subtitles: "读取画面硬字幕",
     keyframes: "智能抽取关键帧",
+    ocr: "本地抄录参数面板",
     planning: "大肥鱼看图拆步骤",
     saving: "生成图文笔记",
     done: "备课完成",
@@ -22,6 +24,7 @@
     selectedProfileId: "ae",
     guides: [],
     currentGuide: null,
+    currentFrames: [],
     onlyReview: false,
     editingStepIndex: null,
     activeJobId: null,
@@ -400,6 +403,10 @@
         </div>
       </div>
       <div class="field">
+        <label>参考截图（如模型配错了图，可切换同视频其他帧）</label>
+        <select name="frame_file"></select>
+      </div>
+      <div class="field">
         <label>操作说明</label>
         <textarea name="instruction"></textarea>
       </div>
@@ -410,6 +417,7 @@
       <div class="step-tools">
         <button type="submit" class="primary-btn" style="height:30px;padding:0 14px;font-size:12.5px;">保存并同步笔记</button>
         <button type="button" class="ghost-btn sm" data-cancel>取消</button>
+        <button type="button" class="ghost-btn sm danger" data-delete-step style="margin-left:auto;">删除此步</button>
       </div>
     `;
 
@@ -420,9 +428,41 @@
     form.elements.instruction.value = step.instruction || "";
     form.elements.params_raw.value = paramsText;
 
+    const frameSel = form.elements.frame_file;
+    const frameOpts = state.currentFrames.length
+      ? state.currentFrames
+      : step.frame_file
+        ? [step.frame_file]
+        : [];
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "（无截图）";
+    frameSel.appendChild(emptyOpt);
+    frameOpts.forEach((fp) => {
+      const opt = document.createElement("option");
+      opt.value = fp;
+      opt.textContent = fp.replace(/^frames\//, "");
+      frameSel.appendChild(opt);
+    });
+    frameSel.value = step.frame_file || "";
+
     form.querySelector("[data-cancel]").addEventListener("click", () => {
       state.editingStepIndex = null;
       renderStepsList(state.currentGuide);
+    });
+
+    form.querySelector("[data-delete-step]").addEventListener("click", async () => {
+      if (!window.confirm(`确定删除第 ${step.index} 步「${step.title}」吗？`)) return;
+      try {
+        const updated = await window.wispApi.deleteStep(guideId, step.index);
+        state.editingStepIndex = null;
+        state.currentGuide = updated;
+        await refreshBookshelfOnly();
+        renderGuideView();
+        showToast("已删除该步骤并重新编号");
+      } catch (err) {
+        showError(err.message);
+      }
     });
 
     form.addEventListener("submit", async (e) => {
@@ -448,6 +488,7 @@
           action_type: form.elements.action_type.value,
           target: form.elements.target.value.trim(),
           panel: form.elements.panel.value.trim(),
+          frame_file: form.elements.frame_file.value,
           instruction: form.elements.instruction.value.trim(),
           params: parsedParams,
           needs_review: false,
@@ -490,13 +531,12 @@
       hideError();
       state.editingStepIndex = null;
       state.onlyReview = false;
-      const guide = await window.wispApi.getGuide(guideId);
+      const [guide, frameData] = await Promise.all([
+        window.wispApi.getGuide(guideId),
+        window.wispApi.listGuideFrames(guideId).catch(() => ({ frames: [] })),
+      ]);
       state.currentGuide = guide;
-      if (guide.profile_id) {
-        state.selectedProfileId = guide.profile_id;
-        applyProfileAccent(guide.profile_id);
-        renderProfiles();
-      }
+      state.currentFrames = frameData.frames || [];
       renderBookshelf();
       renderGuideView();
       $("content-scroll").scrollTop = 0;

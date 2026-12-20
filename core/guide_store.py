@@ -94,6 +94,8 @@ def update_step(guide_id: str, step_index: int, patch: dict[str, Any]) -> Guide:
                 "instruction",
                 "reason",
                 "params",
+                "frame_file",
+                "timestamp_sec",
                 "needs_review",
                 "review_note",
                 "verified",
@@ -104,6 +106,27 @@ def update_step(guide_id: str, step_index: int, patch: dict[str, Any]) -> Guide:
             save_guide(guide)
             return guide
     raise KeyError(f"未找到步骤 {step_index}")
+
+
+def delete_step(guide_id: str, step_index: int) -> Guide:
+    """Remove a step from a guide, renumber remaining steps, and re-sync JSON + Markdown."""
+    guide = load_guide(guide_id)
+    remaining = [s for s in guide.steps if s.index != step_index]
+    if len(remaining) == len(guide.steps):
+        raise KeyError(f"未找到步骤 {step_index}")
+    for i, step in enumerate(remaining, start=1):
+        step.index = i
+    guide.steps = remaining
+    save_guide(guide)
+    return guide
+
+
+def list_guide_frames(guide_id: str) -> list[str]:
+    """Return sorted relative paths of all extracted frames in guides/<id>/frames/."""
+    frames_dir = guide_dir(guide_id) / "frames"
+    if not frames_dir.exists():
+        return []
+    return [f"frames/{p.name}" for p in sorted(frames_dir.glob("frame_*.jpg"))]
 
 
 def delete_guide(guide_id: str) -> bool:

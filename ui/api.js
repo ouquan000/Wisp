@@ -28,6 +28,12 @@
         method: "PATCH",
         body: JSON.stringify(patch),
       }),
+    deleteStep: (guideId, stepIndex) =>
+      request(`/api/guides/${encodeURIComponent(guideId)}/steps/${stepIndex}`, {
+        method: "DELETE",
+      }),
+    listGuideFrames: (guideId) =>
+      request(`/api/guides/${encodeURIComponent(guideId)}/frames`),
     startImport: (payload) =>
       request("/api/import", {
         method: "POST",
