@@ -5,4 +5,5 @@ appPy = rootDir & "\app.py"
 
 Set shell = CreateObject("WScript.Shell")
 shell.CurrentDirectory = rootDir
-shell.Run """" & pythonw & """ """ & appPy & """", 0, False
+' Use 1 (SW_SHOWNORMAL) because pythonw.exe has no console window; 0 (SW_HIDE) hides the GUI window!
+shell.Run """" & pythonw & """ """ & appPy & """", 1, False

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
+import httpx
+
 from config import (
     FRAME_JPEG_QUALITY,
     LONG_VIDEO_THRESHOLD_SEC,
@@ -133,6 +135,31 @@ def _find_cached_video(dl_dir: Path) -> Path | None:
     return max(video_candidates, key=lambda p: p.stat().st_size)
 
 
+def _resolve_b23_shortlink(url: str) -> str:
+    """Resolve b23.tv mobile short links into clean bilibili.com/video/BV... URLs."""
+    if "b23.tv/" not in url.lower():
+        return url
+    for trust_env in (False, True):
+        try:
+            with httpx.Client(
+                trust_env=trust_env,
+                follow_redirects=False,
+                timeout=8.0,
+                headers={"User-Agent": "Mozilla/5.0"},
+            ) as client:
+                r = client.get(url)
+                loc = r.headers.get("location") or ""
+                if loc:
+                    bv = BVID_RE.search(loc)
+                    part = _extract_part_number(loc)
+                    if bv:
+                        return _clean_bilibili_url(loc, bv.group(1), part)
+                    return loc
+        except Exception:
+            continue
+    return url
+
+
 def normalize_source_input(raw_input: str) -> tuple[str, bool]:
     """Normalize user input (B站分享文案 / BV号 / URL / 本地视频路径).
 
@@ -148,7 +175,8 @@ def normalize_source_input(raw_input: str) -> tuple[str, bool]:
 
     url_match = URL_RE.search(text)
     if url_match:
-        return url_match.group(0), False
+        resolved = _resolve_b23_shortlink(url_match.group(0))
+        return resolved, False
 
     bv_match = BVID_RE.search(text)
     if bv_match:
@@ -459,6 +487,11 @@ def _download_with_ytdlp(
             )
 
     res_plain = _run_subprocess(base_cmd + [url], timeout=360)
+    if res_plain.returncode != 0 and "bilibili.com" in url.lower():
+        # System proxy occasionally breaks TLS to domestic Bilibili CDN; retry direct
+        res_direct = _run_subprocess(base_cmd + ["--proxy", "", url], timeout=360)
+        if res_direct.returncode == 0:
+            return res_direct, warnings
     return res_plain, warnings
 
 

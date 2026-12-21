@@ -1,0 +1,30 @@
+{
+  "id": "shader",
+  "name": "Shader / 通用",
+  "version": "GLSL · WebGL · Tech Art",
+  "language": "zh-CN / en-US",
+  "accent": "#B794F4",
+  "window_title_keywords": ["Visual Studio Code", "Blender", "Unity", "Unreal"],
+  "executable": "",
+  "quick_search": {
+    "tool": "Command / Node Search",
+    "hotkey": "ctrl+shift+p",
+    "confirm_key": "enter",
+    "hint": "在编辑器或渲染引擎中按快捷键搜索节点/命令"
+  },
+  "panels": {
+    "shader_code": "着色器代码 / 节点图",
+    "viewport": "渲染效果预览",
+    "inspector": "材质与统一变量 (Uniforms)"
+  },
+  "ocr_regions": {
+    "param_panel": [0.0, 0.05, 0.50, 0.80],
+    "subtitle_bar": [0.10, 0.80, 0.90, 0.96],
+    "enhance_dark_blue": false
+  },
+  "planner_notes": [
+    "这是 Shader / 实时渲染 / 技术美术解析视频，按算法管线或渲染效果拆解成清晰可复现的模块步骤（如网格划分、光线步进、采样抗锯齿、高光/散景合成等）。",
+    "重点在 params 中记录截图或字幕里提到的具体常量、参数公式、网格尺寸、采样次数、颜色/粗糙度/IOR 等关键数值或核心 GLSL 公式片段。",
+    "纯原理图解、公式推导、渲染对比与代码逻辑步骤归类为 hint，明确写出可复现的实现要点与数学直觉。"
+  ]
+}

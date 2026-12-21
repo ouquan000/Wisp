@@ -11,9 +11,12 @@ Upgrades in v0.1.1:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from difflib import SequenceMatcher
 import json
 import re
 import shutil
+import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -403,9 +406,11 @@ def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> lis
         if deduped:
             prev = deduped[-1]
             same_time = abs(step.timestamp_sec - prev.timestamp_sec) <= 6.0
+            same_frame = bool(step.frame_file and prev.frame_file and step.frame_file == prev.frame_file)
             same_target = bool(step.target and prev.target and step.target.lower() == prev.target.lower())
-            same_title = step.title == prev.title
-            if same_time and (same_title or same_target):
+            title_sim = SequenceMatcher(None, step.title, prev.title).ratio()
+            instr_sim = SequenceMatcher(None, step.instruction, prev.instruction).ratio()
+            if (same_time or same_frame) and (same_target or title_sim >= 0.55 or instr_sim >= 0.55):
                 # Keep the richer version (more params or longer instruction)
                 if len(step.params) > len(prev.params) or (
                     len(step.params) == len(prev.params) and len(step.instruction) > len(prev.instruction)
@@ -453,14 +458,17 @@ def plan_guide(
     prereqs: list[str] = []
     model_warnings: list[str] = []
     model_used = DEFAULT_MODEL
+    warn_lock = threading.Lock()
+    done_chunks = [0]
 
-    for c_idx, frame_chunk in enumerate(chunks, start=1):
+    def _plan_one_chunk(c_idx: int, frame_chunk: list[ExtractedFrame]) -> tuple[int, dict[str, Any], str]:
         chunk_note = ""
         if total_chunks > 1:
+            overlap_hint = "（前 1~2 帧仅作承上启下的上下文参考，若操作已在上一段完成请勿重复输出。）" if c_idx > 1 else ""
             chunk_note = (
                 f"当前正在拆解整期教程的第 {c_idx}/{total_chunks} 段"
                 f"（时间范围 {frame_chunk[0].timestamp_label}~{frame_chunk[-1].timestamp_label}），"
-                "只需输出本时间段内的操作步骤，不要编造其他时段的内容。"
+                f"只需输出本时间段内的操作步骤，不要编造其他时段的内容。{overlap_hint}"
             )
         system_prompt = _build_system_prompt(profile, chunk_note=chunk_note)
 
@@ -482,28 +490,41 @@ def plan_guide(
             part_label=part_label,
         )
 
-        parsed: dict[str, Any] | None = None
         last_err: Exception | None = None
-        base_pct = 74 + int((c_idx - 1) * (18 / total_chunks))
-
         for m_idx, model in enumerate((DEFAULT_MODEL, FALLBACK_VISION_MODEL)):
             try:
-                label = "大肥鱼主模型" if m_idx == 0 else "备用视觉模型"
-                seg_txt = f"第 {c_idx}/{total_chunks} 段" if total_chunks > 1 else ""
-                report("planning", base_pct + m_idx * 4, f"等待{label}（{model.split(':')[-1]}）拆解{seg_txt}...")
-                parsed = _call_vision_model(model, system_prompt, user_content)
-                model_used = model
-                break
+                if total_chunks == 1:
+                    label = "大肥鱼主模型" if m_idx == 0 else "备用视觉模型"
+                    report("planning", 78 + m_idx * 8, f"等待{label}（{model.split(':')[-1]}）看图写攻略...")
+                parsed_obj = _call_vision_model(model, system_prompt, user_content)
+                return c_idx, parsed_obj, model
             except Exception as exc:
                 last_err = exc
                 if m_idx == 0:
                     warn_msg = f"主力模型调用异常（{exc}），已自动切换备用视觉模型完成备课。"
-                    if warn_msg not in ingest.warnings:
-                        ingest.warnings.append(warn_msg)
+                    with warn_lock:
+                        if warn_msg not in ingest.warnings:
+                            ingest.warnings.append(warn_msg)
+        raise RuntimeError(f"第 {c_idx}/{total_chunks} 段视觉模型备课失败：{last_err}")
 
-        if parsed is None:
-            raise RuntimeError(f"视觉模型备课失败：{last_err}")
+    chunk_results: dict[int, tuple[dict[str, Any], str]] = {}
+    if total_chunks == 1:
+        _, parsed_one, used_one = _plan_one_chunk(1, chunks[0])
+        chunk_results[1] = (parsed_one, used_one)
+    else:
+        report("planning", 75, f"同时并发请求大肥鱼拆解全部 {total_chunks} 段（提速 3 倍）...")
+        with ThreadPoolExecutor(max_workers=min(3, total_chunks)) as pool:
+            futs = {pool.submit(_plan_one_chunk, idx, ch): idx for idx, ch in enumerate(chunks, start=1)}
+            for fut in as_completed(futs):
+                c_idx, parsed_obj, used_m = fut.result()
+                chunk_results[c_idx] = (parsed_obj, used_m)
+                done_chunks[0] += 1
+                pct = 75 + int(round((done_chunks[0] / total_chunks) * 18))
+                report("planning", pct, f"已完成 {done_chunks[0]}/{total_chunks} 段拆解...")
 
+    for c_idx in range(1, total_chunks + 1):
+        parsed, used_m = chunk_results[c_idx]
+        model_used = used_m
         s_txt = str(parsed.get("summary", "")).strip()
         if s_txt and s_txt not in summaries:
             summaries.append(s_txt)

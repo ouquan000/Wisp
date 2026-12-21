@@ -256,8 +256,25 @@ def _ensure_stdio() -> None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
+def _focus_existing_window(window_title: str) -> bool:
+    """If Wisp is already running, restore and bring its window to front."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            return False
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
 def _apply_windows_chrome(window_title: str) -> None:
-    """Apply dark title bar and Wisp window icon on Windows 11."""
+    """Apply dark title bar, Wisp window icon, and ensure visibility on Windows 11."""
     if sys.platform != "win32":
         return
     try:
@@ -266,6 +283,8 @@ def _apply_windows_chrome(window_title: str) -> None:
         hwnd = user32.FindWindowW(None, window_title)
         if not hwnd:
             return
+        if not user32.IsWindowVisible(hwnd):
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
         value = ctypes.c_int(1)
         # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), ctypes.sizeof(value))
@@ -305,6 +324,9 @@ def _serve_http(http_app: bottle.Bottle, host: str, port: int) -> None:
 
 def main() -> None:
     _ensure_stdio()
+    title = "Wisp · 教程备课工作台"
+    if _focus_existing_window(title):
+        return
     GUIDES_DIR.mkdir(parents=True, exist_ok=True)
     port = _find_free_port()
     http_app = build_http_app()
@@ -317,7 +339,6 @@ def main() -> None:
     server_thread.start()
 
     bridge = NativeBridge()
-    title = "Wisp · 教程备课工作台"
     window = webview.create_window(
         title=title,
         url=f"http://127.0.0.1:{port}/",
