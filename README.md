@@ -20,8 +20,8 @@
 只在 `main` 分支小步提交，每个里程碑打一个 `git tag` 当作游戏存档点：
 
 - `v0.0.1`（Step 0 · 已完成）：骨架搭建 + `magpie` 视觉体检 + 本地 OCR 调优测速 + `profiles/ae.json`
-- `v0.1.0`（Step 1 · 已完成）：深色护眼 Wisp 桌面工作台（`pywebview`）+ B 站/本地视频抓取抽帧 + 大肥鱼跨软件拆解（AE / Blender / Houdini 卡带）+ 图文审稿/原图放大/行内微调同步写入 `guide.json` 与 `guide.md`
-- `v0.2.0`（Step 2）：透明穿透悬浮窗（永不抢焦点）+ 呼吸发光框 + 发光键帽 + 快捷搜索提示 + 局部 OCR
+- `v0.1.0` ~ `v0.1.3`（Step 1 · 已完成）：深色护眼 Wisp 桌面工作台（`pywebview`）+ B 站/本地视频抓取与缓存复用 + 本地 RapidOCR 硬字幕/参数面板识字 + 1:1 面板特写 + 并发分段备课 + 自动识别领域与自动生成新卡带 + Kimi 双模型交叉质检与精准补拍
+- `v0.2.0`（Step 2 · 已完成）：纯 Win32 `UpdateLayeredWindow` 透明穿透高亮层（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` 永不抢焦点不关菜单）+ 呼吸发光框 + 发光键帽（0ms 按键过关）+ 快捷搜索自动复制 + 局部 RapidOCR 亮灯 + 按住 `Alt+S` 聚光灯压暗 + 可拖动深色悬浮引导卡 + 工作台一键「召唤小光灵」
 - `v0.3.0`（Step 3）：真实 AE 2025 教程手感调优 + 高频图标库 + 按住一键压暗聚光灯
 - `v0.4.0`（以后）：Blender / Houdini 卡带深化、点中框自动推进、一键导出为 MagicDream `.mdpack` 节点
 

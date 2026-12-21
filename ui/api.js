@@ -36,6 +36,11 @@
       request(`/api/guides/${encodeURIComponent(guideId)}/frames`),
     reviewGuide: (guideId) =>
       request(`/api/guides/${encodeURIComponent(guideId)}/review`, { method: "POST" }),
+    launchWisp: (guideId, step = 1) =>
+      request(`/api/guides/${encodeURIComponent(guideId)}/launch-wisp`, {
+        method: "POST",
+        body: JSON.stringify({ step }),
+      }),
     startImport: (payload) =>
       request("/api/import", {
         method: "POST",

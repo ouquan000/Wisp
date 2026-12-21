@@ -405,7 +405,21 @@
           renderStepsList(guide);
         });
 
-        tools.append(verifyBtn, editBtn);
+        const guideFromHereBtn = document.createElement("button");
+        guideFromHereBtn.type = "button";
+        guideFromHereBtn.className = "ghost-btn sm";
+        guideFromHereBtn.textContent = "✨ 从这步带路";
+        guideFromHereBtn.title = "直接从这一步召唤透明小光灵悬浮引导";
+        guideFromHereBtn.addEventListener("click", async () => {
+          try {
+            await window.wispApi.launchWisp(guide.id, step.index);
+            showToast(`小光灵已从第 ${step.index} 步起飞！`);
+          } catch (err) {
+            showError(err.message);
+          }
+        });
+
+        tools.append(verifyBtn, editBtn, guideFromHereBtn);
         body.appendChild(tools);
       }
 
@@ -739,6 +753,16 @@
     $("btn-open-source").addEventListener("click", () => {
       if (!state.currentGuide || !state.currentGuide.source_url) return;
       window.wispApi.openExternalUrl(state.currentGuide.source_url).catch((e) => showError(e.message));
+    });
+
+    $("btn-start-wisp").addEventListener("click", async () => {
+      if (!state.currentGuide) return;
+      try {
+        await window.wispApi.launchWisp(state.currentGuide.id, 1);
+        showToast("✨ 小光灵已起飞！可按 Alt+←/→ 切步、Alt+R 照亮、按住 Alt+S 聚光灯");
+      } catch (err) {
+        showError(err.message);
+      }
     });
 
     $("btn-review-guide").addEventListener("click", async () => {

@@ -6,6 +6,7 @@ import ctypes
 import os
 import socket
 from socketserver import ThreadingMixIn
+import subprocess
 import sys
 import threading
 import uuid
@@ -209,6 +210,37 @@ def build_http_app() -> bottle.Bottle:
     @app.get("/api/guides/<guide_id>/frames")
     def api_guide_frames(guide_id: str):
         return {"frames": list_guide_frames(guide_id)}
+
+    @app.post("/api/guides/<guide_id>/launch-wisp")
+    def api_launch_wisp(guide_id: str):
+        payload = bottle.request.json or {}
+        try:
+            start_step = max(1, int(payload.get("step", 1) or 1))
+        except Exception:
+            start_step = 1
+        try:
+            load_guide(guide_id)
+        except FileNotFoundError as exc:
+            bottle.response.status = 404
+            return {"error": str(exc)}
+
+        # Launch overlay in a clean detached pythonw process so it never blocks the workbench
+        py_exe = Path(sys.executable)
+        if sys.platform == "win32":
+            pyw = py_exe.with_name("pythonw.exe")
+            launcher = str(pyw if pyw.exists() else py_exe)
+            creationflags = subprocess.CREATE_NO_WINDOW
+        else:
+            launcher = str(py_exe)
+            creationflags = 0
+
+        root_dir = Path(__file__).resolve().parent
+        subprocess.Popen(
+            [launcher, "-m", "overlay.runner", guide_id, "--step", str(start_step)],
+            cwd=str(root_dir),
+            creationflags=creationflags,
+        )
+        return {"launched": True, "guide_id": guide_id, "step": start_step}
 
     @app.post("/api/guides/<guide_id>/review")
     def api_review_guide(guide_id: str):
