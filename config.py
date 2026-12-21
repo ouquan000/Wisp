@@ -7,15 +7,18 @@ PROFILES_DIR = ROOT_DIR / "profiles"
 ICONS_DIR = ROOT_DIR / "assets" / "icons"
 UI_DIR = ROOT_DIR / "ui"
 
-DEFAULT_PROFILE = "ae"
+DEFAULT_PROFILE = "auto"
 
 # 本地 magpie OpenAI 兼容网关
 MAGPIE_BASE_URL = "http://127.0.0.1:3425/v1"
 MAGPIE_API_KEY = "magpie-local"
 
-# 主力与备用视觉模型（均为 1M 上下文、text+image）
-DEFAULT_MODEL = "wb-panel/cn:deepseek-v4.1-flash"
-FALLBACK_VISION_MODEL = "wb-panel/cn:glm-5.3-flash"
+# 主力与多模型协同分工（均走免费管够的 wb-panel/cn，1M 上下文、text+image）
+DEFAULT_MODEL = "wb-panel/cn:deepseek-v4.1-flash"          # 主力备课员
+FALLBACK_VISION_MODEL = "wb-panel/cn:glm-5.3-flash"        # 备课备用 & 极速自动认卡带员
+REVIEWER_MODEL = "wb-panel/cn:kimi-k3.1-pro"               # 二号异构质检官（交叉审稿 & 补漏）
+REVIEWER_FALLBACK_MODEL = "wb-panel/cn:glm-5.3-flash"      # 质检官备用
+AUTO_PROFILE_MODEL = "wb-panel/cn:glm-5.3-flash"           # 自动识别领域与生成新卡带（~1.8s）
 
 # B 站抓取配置（自动借用本机浏览器登录态，用于拿高清画质与 AI 字幕）
 PREFERRED_BROWSER = "edge"

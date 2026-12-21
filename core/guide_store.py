@@ -70,6 +70,7 @@ def list_guides() -> list[dict[str, Any]]:
                     "verified_count": verified_count,
                     "cover_frame": cover,
                     "subtitle_source": guide.subtitle_source,
+                    "audit_score": guide.audit.get("score") if isinstance(guide.audit, dict) else None,
                     "folder": str(path.parent),
                 }
             )
@@ -122,11 +123,12 @@ def delete_step(guide_id: str, step_index: int) -> Guide:
 
 
 def list_guide_frames(guide_id: str) -> list[str]:
-    """Return sorted relative paths of all extracted frames in guides/<id>/frames/."""
+    """Return sorted relative paths of all extracted + QA resampled frames."""
     frames_dir = guide_dir(guide_id) / "frames"
     if not frames_dir.exists():
         return []
-    return [f"frames/{p.name}" for p in sorted(frames_dir.glob("frame_*.jpg"))]
+    files = sorted(frames_dir.glob("frame_*.jpg")) + sorted(frames_dir.glob("fix_*.jpg"))
+    return [f"frames/{p.name}" for p in files]
 
 
 def delete_guide(guide_id: str) -> bool:

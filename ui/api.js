@@ -34,6 +34,8 @@
       }),
     listGuideFrames: (guideId) =>
       request(`/api/guides/${encodeURIComponent(guideId)}/frames`),
+    reviewGuide: (guideId) =>
+      request(`/api/guides/${encodeURIComponent(guideId)}/review`, { method: "POST" }),
     startImport: (payload) =>
       request("/api/import", {
         method: "POST",

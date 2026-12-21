@@ -428,6 +428,7 @@ def plan_guide(
     ingest: IngestResult,
     profile_id: str | None = None,
     progress_cb: ProgressCallback | None = None,
+    enable_review: bool = True,
 ) -> Guide:
     """Ask DeepSeek via local magpie gateway to turn subtitles + keyframes + panel OCR into a Guide."""
 
@@ -435,7 +436,12 @@ def plan_guide(
         if progress_cb:
             progress_cb(stage, pct, msg)
 
-    profile = load_profile(profile_id)
+    effective_pid = (
+        ingest.resolved_profile_id
+        if (not profile_id or profile_id.strip().lower() == "auto")
+        else profile_id
+    )
+    profile = load_profile(effective_pid)
     sw_name = f"{profile.get('name', 'Software')} {profile.get('version', '')}".strip()
 
     chunks = _split_frame_chunks(ingest.frames)
@@ -569,12 +575,24 @@ def plan_guide(
         steps=steps,
     )
 
-    report("saving", 95, "正在保存 guide.json 与图文笔记 guide.md...")
+    report("saving", 88, "初稿已生成，正在写入本地帧与草稿...")
     if ingest.staging_frames_dir and ingest.staging_frames_dir.exists():
         final_frames_dir = ingest.guide_folder / "frames"
         if final_frames_dir.exists():
             shutil.rmtree(final_frames_dir, ignore_errors=True)
         ingest.staging_frames_dir.replace(final_frames_dir)
     save_guide(guide)
-    report("done", 100, f"备课完成！共拆出 {len(guide.steps)} 个步骤。")
+
+    if enable_review:
+        from core.reviewer import review_and_enrich_guide
+
+        guide = review_and_enrich_guide(
+            guide,
+            video_path=ingest.video_path,
+            subtitles_text=ingest.subtitles_text,
+            progress_cb=progress_cb,
+        )
+
+    score_txt = f" · 质检 {guide.audit['score']} 分" if guide.audit.get("score") is not None else ""
+    report("done", 100, f"备课完成！共拆出 {len(guide.steps)} 步{score_txt}")
     return guide

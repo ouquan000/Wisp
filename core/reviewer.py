@@ -1,0 +1,490 @@
+"""Cross-model QA reviewer & targeted frame-patching engine (v0.2).
+
+Uses a second, different-family vision model (kimi-k3.1-pro, fallback glm-5.3-flash)
+to automatically audit a planned Guide against full subtitles + freshly resampled
+high-res frames around flagged steps & time gaps:
+  1. Fills in previously occluded/blurry parameter values and clears false needs_review flags.
+  2. Recovers genuinely missed steps found in subtitles / gap frames.
+  3. Removes duplicate boundary steps left over from chunked planning.
+  4. Writes a transparent `guide.audit` health score & summary so users don't have to guess.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from config import (
+    FRAME_JPEG_QUALITY,
+    MAGPIE_API_KEY,
+    MAGPIE_BASE_URL,
+    REVIEWER_FALLBACK_MODEL,
+    REVIEWER_MODEL,
+    WORK_DIR,
+)
+from core.frame_ocr import extract_panel_text
+from core.guide_store import guide_dir, save_guide
+from core.ingest import ExtractedFrame, _ffmpeg_exe, _find_cached_video
+from core.models import Guide, GuideStep, StepParam, format_timestamp
+from core.planner import (
+    _build_contact_sheets,
+    _build_panel_detail_sheets,
+    _extract_json_object,
+    _sanitize_steps,
+)
+from core.profiles import load_profile
+
+ProgressCallback = Callable[[str, int, str], None]
+
+_BLURRY_HINT_RE = re.compile(r"未看清|看不清|模糊|待核对|遮挡|未知")
+
+
+def _locate_video_for_guide(guide: Guide, explicit_video_path: Path | None = None) -> Path | None:
+    if explicit_video_path and explicit_video_path.exists():
+        return explicit_video_path
+    # Check local source path
+    if guide.source_url and not guide.source_url.startswith(("http://", "https://")):
+        p = Path(guide.source_url)
+        if p.exists() and p.is_file():
+            return p
+    # Check cached download dir
+    dl_dir = WORK_DIR / "downloads" / guide.id
+    return _find_cached_video(dl_dir)
+
+
+def _grab_targeted_frames(
+    video_path: Path,
+    timestamps: list[float],
+    frames_dir: Path,
+    duration_sec: float,
+) -> list[ExtractedFrame]:
+    """Fast-seek with FFmpeg to capture crisp extra frames at exact timestamps."""
+    if not timestamps:
+        return []
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg = _ffmpeg_exe()
+    qscale = max(2, min(8, int(round((100 - FRAME_JPEG_QUALITY) / 4))))
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+    # Deduplicate timestamps within 1.5s of each other
+    clean_ts: list[float] = []
+    max_t = max(1.0, float(duration_sec or 0.0) - 0.8) if duration_sec else 99999.0
+    for t in sorted(timestamps):
+        t_clamped = max(0.5, min(max_t, float(t)))
+        if not clean_ts or abs(t_clamped - clean_ts[-1]) >= 1.5:
+            clean_ts.append(t_clamped)
+
+    # Cap total resampled frames to keep QA fast (~12 frames max -> 3 sheets)
+    clean_ts = clean_ts[:12]
+
+    captured: list[ExtractedFrame] = []
+    for idx, ts in enumerate(clean_ts, start=1):
+        label = format_timestamp(ts)
+        safe_ts = label.replace(":", "m") + "s"
+        fname = f"fix_{idx:02d}_{safe_ts}.jpg"
+        out_path = frames_dir / fname
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            f"{ts:.2f}",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-q:v",
+            str(qscale),
+            str(out_path),
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=25, creationflags=creationflags)
+            if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 4000:
+                captured.append(
+                    ExtractedFrame(
+                        timestamp_sec=round(ts, 2),
+                        timestamp_label=label,
+                        rel_path=f"frames/{fname}",
+                        abs_path=out_path,
+                    )
+                )
+        except Exception:
+            continue
+    return captured
+
+
+def _find_audit_targets(guide: Guide) -> tuple[list[GuideStep], list[tuple[float, float]]]:
+    """Identify steps needing review/value fill and large time gaps (>42s)."""
+    flagged: list[GuideStep] = []
+    for s in guide.steps:
+        has_blurry_param = any(_BLURRY_HINT_RE.search(p.value or "") for p in s.params)
+        if s.needs_review or has_blurry_param:
+            flagged.append(s)
+
+    gaps: list[tuple[float, float]] = []
+    ordered = sorted(guide.steps, key=lambda x: x.timestamp_sec)
+    for i in range(1, len(ordered)):
+        t1 = ordered[i - 1].timestamp_sec
+        t2 = ordered[i].timestamp_sec
+        if t2 - t1 >= 42.0:
+            gaps.append((t1, t2))
+    if ordered and guide.duration_sec > 0 and (guide.duration_sec - ordered[-1].timestamp_sec) >= 42.0:
+        gaps.append((ordered[-1].timestamp_sec, guide.duration_sec - 6.0))
+
+    return flagged, gaps
+
+
+def _build_draft_digest(guide: Guide) -> str:
+    lines: list[str] = []
+    for s in guide.steps:
+        p_str = ", ".join(f"{p.name}={p.value}" for p in s.params[:8]) if s.params else "无参数"
+        flag = f" [待核对: {s.review_note}]" if s.needs_review else ""
+        lines.append(
+            f"#{s.index:02d} [{s.timestamp_label}] ({s.action_type}:{s.target}) "
+            f"{s.title} | 面板:{s.panel} | 参数:{p_str} | 图:{s.frame_file}{flag}\n"
+            f"    说明: {s.instruction}"
+        )
+    return "\n".join(lines)
+
+
+def _call_reviewer_model(
+    model: str,
+    system_prompt: str,
+    user_content: list[dict[str, Any]],
+) -> dict[str, Any]:
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.1,
+    }
+    timeout = httpx.Timeout(95.0, connect=10.0)
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
+        resp = client.post(
+            f"{MAGPIE_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
+            json=payload,
+        )
+    if resp.status_code != 200:
+        raise RuntimeError(f"质检模型 HTTP {resp.status_code}：{resp.text[:240]}")
+    content = resp.json()["choices"][0]["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("质检模型返回为空")
+    return _extract_json_object(content)
+
+
+def _load_all_guide_frames(gdir: Path) -> list[ExtractedFrame]:
+    fdir = gdir / "frames"
+    if not fdir.exists():
+        return []
+    out: list[ExtractedFrame] = []
+    for p in sorted(fdir.glob("*.jpg")):
+        m = re.search(r"_(\d+)m(\d+)s\.jpg$", p.name)
+        ts = float(int(m.group(1)) * 60 + int(m.group(2))) if m else 0.0
+        out.append(
+            ExtractedFrame(
+                timestamp_sec=ts,
+                timestamp_label=format_timestamp(ts),
+                rel_path=f"frames/{p.name}",
+                abs_path=p,
+            )
+        )
+    return out
+
+
+def review_and_enrich_guide(
+    guide: Guide,
+    video_path: Path | None = None,
+    subtitles_text: str = "",
+    progress_cb: ProgressCallback | None = None,
+) -> Guide:
+    """Run cross-model QA (Kimi / GLM) + targeted frame resampling to patch gaps and clear reviews."""
+
+    def report(stage: str, pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(stage, pct, msg)
+
+    gdir = guide_dir(guide.id)
+    profile = load_profile(guide.profile_id)
+    if not subtitles_text:
+        sub_path = gdir / "subtitles.txt"
+        if sub_path.exists():
+            raw_sub = sub_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not raw_sub.startswith("(本视频未提取到字幕"):
+                subtitles_text = raw_sub
+
+    flagged, gaps = _find_audit_targets(guide)
+    resolved_video = _locate_video_for_guide(guide, video_path)
+
+    # 1. Targeted frame resampling around flagged steps & large time gaps
+    extra_frames: list[ExtractedFrame] = []
+    if resolved_video is not None and (flagged or gaps):
+        report(
+            "reviewing",
+            89,
+            f"质检官发现 {len(flagged)} 处待核对与 {len(gaps)} 处时间空档，正在精准补拍高清帧...",
+        )
+        wanted_ts: list[float] = []
+        for s in flagged[:4]:
+            wanted_ts.append(max(1.0, s.timestamp_sec - 2.2))
+            wanted_ts.append(s.timestamp_sec + 2.2)
+        for t1, t2 in gaps[:3]:
+            wanted_ts.append((t1 + t2) / 2.0)
+        extra_frames = _grab_targeted_frames(
+            resolved_video,
+            wanted_ts,
+            gdir / "frames",
+            guide.duration_sec,
+        )
+
+    # Run fast local panel OCR on newly captured fix frames
+    extra_ocr_lines: list[str] = []
+    for f in extra_frames:
+        try:
+            txt = extract_panel_text(f.abs_path, profile=profile)
+            if txt:
+                extra_ocr_lines.append(f"[{f.rel_path} @ {f.timestamp_label}]\n{txt}")
+        except Exception:
+            continue
+
+    sys_prompt = """你是 Wisp 的“独立二号质检官”。上一位 AI 已经写好了教程初稿，你的任务是**严格交叉核对**：对照完整字幕、初稿步骤、以及针对标黄/空档时间精准补拍的高清原图与参数特写图，查漏补缺、清除重复，并给出诚实的健康评分。
+
+你必须遵守以下铁律：
+1. **绝不瞎编**：只有你在补拍的高清原图、特写图、本地 OCR 或字幕中**明确看到/读到**的数值才允许回填；如果补拍帧依然没拍到，就保留原样并在 `remaining_issues` 里坦白写明。
+2. **只做精准修补，不要推倒重写**：
+   - `patches`：针对现有某一步（按 `index` 指定），补全缺失或标为“未看清”的参数项；如果关键疑问已解决，把 `needs_review` 改为 `false`；如果补拍帧比原图更清晰，可以把 `frame_file` 换成补拍帧路径（必须原样取自下方提供的 `frames/fix_...jpg`）。
+   - `remove_indices`：只填入**明显重复**的多余步骤编号（例如分段交界处同一秒写了两条几乎一样的操作）。没有重复就填 `[]`。
+   - `add_steps`：只有当完整字幕中老师明明教了**重要实操步骤或关键知识点**、而初稿完全漏掉时才补充；不要为了凑数强行加步。没有遗漏就填 `[]`。
+3. **`ocr_text` 合规**：新增或修改步骤若 `action_type` 为 `"ocr_text"`，`target` 必须是真实存在的单个界面短词，严禁斜杠拼接。
+4. **只输出纯 JSON 对象**，结构如下：
+{
+  "score": 92,
+  "coverage_note": "用 1~2 句大白话汇报：全片覆盖是否完整、本次补齐了哪些参数/步骤、去掉了几条重复",
+  "remove_indices": [],
+  "patches": [
+    {
+      "index": 11,
+      "params": [{"name": "分散", "value": "2.5", "note": "从补拍帧读取"}],
+      "needs_review": false,
+      "review_note": "",
+      "frame_file": "frames/fix_01_02m35s.jpg",
+      "instruction_append": ""
+    }
+  ],
+  "add_steps": [
+    {
+      "title": "简短标题",
+      "timestamp_sec": 250.0,
+      "action_type": "hint",
+      "target": "核心词",
+      "panel": "所在面板",
+      "params": [],
+      "instruction": "清晰操作指导",
+      "reason": "作用",
+      "frame_file": "frames/fix_03_04m10s.jpg",
+      "needs_review": false,
+      "review_note": ""
+    }
+  ],
+  "remaining_issues": ["如仍有视频本身未拍清的参数，简短列出；没有则为空数组"]
+}"""
+
+    sub_preview = subtitles_text.strip()
+    if len(sub_preview) > 18000:
+        sub_preview = sub_preview[:18000] + "\n...(字幕已截断)"
+
+    gap_desc = (
+        "，".join(f"{format_timestamp(a)}~{format_timestamp(b)}" for a, b in gaps)
+        if gaps
+        else "无明显长断层"
+    )
+    flagged_desc = (
+        ", ".join(f"#{s.index}({s.timestamp_label})" for s in flagged)
+        if flagged
+        else "无待核对步骤"
+    )
+
+    intro = (
+        f"教程标题：{guide.title}（软件卡带：{guide.software_name}，总时长 {format_timestamp(guide.duration_sec)}）\n"
+        f"初稿步骤数：{len(guide.steps)} | 初稿标黄步骤：{flagged_desc} | 较大时间间隔：{gap_desc}\n\n"
+        f"【完整字幕（用来核对是否漏步）】\n{sub_preview or '（无字幕）'}\n\n"
+        f"【当前初稿步骤清单】\n{_build_draft_digest(guide)}\n\n"
+        f"【补拍帧本地面板 OCR 文字】\n{chr(10).join(extra_ocr_lines) if extra_ocr_lines else '（无新增补拍帧或未检出面板文字）'}\n\n"
+        "请结合下方精准补拍的高清帧与参数特写图，执行交叉质检并输出严格 JSON："
+    )
+
+    user_content: list[dict[str, Any]] = [{"type": "text", "text": intro}]
+    if extra_frames:
+        contact_sheets = _build_contact_sheets(extra_frames)
+        panel_sheets = _build_panel_detail_sheets(extra_frames, profile)
+        slot_names = ("左上", "右上", "左下", "右下")
+        for idx, (b64, ch) in enumerate(contact_sheets, start=1):
+            if len(ch) == 1:
+                cap = f"补拍完整帧 {idx}: {ch[0].rel_path} ({ch[0].timestamp_label})"
+            else:
+                desc = "；".join(f"{slot_names[i]}={f.rel_path}({f.timestamp_label})" for i, f in enumerate(ch))
+                cap = f"补拍完整画面 2x2 图 {idx}（{desc}）"
+            user_content.append({"type": "text", "text": cap})
+            user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+
+        for idx, (b64, ch) in enumerate(panel_sheets, start=1):
+            desc = " | ".join(f"第{i + 1}栏={f.rel_path}({f.timestamp_label})" for i, f in enumerate(ch))
+            user_content.append({"type": "text", "text": f"补拍参数面板 1:1 特写 {idx}（{desc}）"})
+            user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+
+    parsed: dict[str, Any] | None = None
+    reviewer_used = REVIEWER_MODEL
+    last_err: Exception | None = None
+
+    for idx, model in enumerate((REVIEWER_MODEL, REVIEWER_FALLBACK_MODEL)):
+        try:
+            short_m = model.split(":")[-1]
+            report("reviewing", 92 + idx * 2, f"二号质检官（{short_m}）正在交叉核对字幕与补拍特写...")
+            parsed = _call_reviewer_model(model, sys_prompt, user_content)
+            reviewer_used = model
+            break
+        except Exception as exc:
+            last_err = exc
+
+    if parsed is None:
+        guide.audit = {
+            "score": None,
+            "reviewer_model": "",
+            "coverage_note": f"自动质检暂未联通（{last_err}），可稍后在工作台点击「一键复检」。",
+            "patched_count": 0,
+            "added_count": 0,
+            "removed_count": 0,
+            "extra_frames_count": len(extra_frames),
+            "remaining_issues": [],
+        }
+        save_guide(guide)
+        return guide
+
+    all_frames = _load_all_guide_frames(gdir)
+    valid_paths = {f.rel_path for f in all_frames}
+
+    # 2. Apply patches safely (merge params by name so existing good params are never lost)
+    step_by_idx = {s.index: s for s in guide.steps}
+    patched_count = 0
+    for patch in parsed.get("patches") or []:
+        if not isinstance(patch, dict):
+            continue
+        try:
+            target_idx = int(patch.get("index", 0))
+        except Exception:
+            continue
+        step = step_by_idx.get(target_idx)
+        if step is None:
+            continue
+
+        changed = False
+        new_params = patch.get("params") or []
+        if isinstance(new_params, list) and new_params:
+            existing_map = {p.name: p for p in step.params}
+            for rp in new_params:
+                if not isinstance(rp, dict):
+                    continue
+                sp = StepParam.from_dict(rp)
+                if not sp.name or not sp.value:
+                    continue
+                if sp.name in existing_map:
+                    old_val = existing_map[sp.name].value
+                    if _BLURRY_HINT_RE.search(old_val) or not old_val:
+                        existing_map[sp.name].value = sp.value
+                        if sp.note:
+                            existing_map[sp.name].note = sp.note
+                        changed = True
+                else:
+                    step.params.append(sp)
+                    existing_map[sp.name] = sp
+                    changed = True
+
+        if patch.get("needs_review") is False and step.needs_review:
+            step.needs_review = False
+            step.review_note = ""
+            changed = True
+        elif isinstance(patch.get("review_note"), str) and patch["review_note"].strip():
+            step.review_note = patch["review_note"].strip()
+
+        new_ff = str(patch.get("frame_file") or "").strip().replace("\\", "/")
+        if new_ff and new_ff in valid_paths:
+            step.frame_file = new_ff
+            changed = True
+
+        append_txt = str(patch.get("instruction_append") or "").strip()
+        if append_txt and append_txt not in step.instruction:
+            step.instruction = (step.instruction + " " + append_txt).strip()
+            changed = True
+
+        if changed:
+            patched_count += 1
+
+    # 3. Apply duplicate removals (with safety cap <= 25% of steps)
+    raw_removals = parsed.get("remove_indices") or []
+    remove_set: set[int] = set()
+    max_removable = max(1, len(guide.steps) // 4)
+    for r in raw_removals:
+        try:
+            ri = int(r)
+            if ri in step_by_idx and len(remove_set) < max_removable:
+                remove_set.add(ri)
+        except Exception:
+            continue
+
+    kept_steps = [s for s in guide.steps if s.index not in remove_set]
+    removed_count = len(guide.steps) - len(kept_steps)
+
+    # 4. Append genuinely missed steps
+    added_count = 0
+    for raw_add in (parsed.get("add_steps") or [])[:5]:
+        if not isinstance(raw_add, dict):
+            continue
+        new_step = GuideStep.from_dict(raw_add, default_index=len(kept_steps) + 1)
+        if not new_step.title or not new_step.instruction:
+            continue
+        kept_steps.append(new_step)
+        added_count += 1
+
+    # 5. Re-sanitize, sort chronologically, and renumber cleanly
+    guide.steps = _sanitize_steps(kept_steps, all_frames)
+
+    try:
+        score = int(round(float(parsed.get("score", 90))))
+        score = max(0, min(100, score))
+    except Exception:
+        score = 90
+
+    guide.audit = {
+        "score": score,
+        "reviewer_model": reviewer_used,
+        "coverage_note": str(parsed.get("coverage_note") or "双模型交叉质检完成。").strip(),
+        "patched_count": patched_count,
+        "added_count": added_count,
+        "removed_count": removed_count,
+        "extra_frames_count": len(extra_frames),
+        "remaining_issues": [
+            str(x).strip()
+            for x in (parsed.get("remaining_issues") or [])
+            if str(x).strip()
+        ][:6],
+    }
+
+    report(
+        "saving",
+        97,
+        f"质检完成（健康分 {score}/100，补参数 {patched_count} 处 · 补漏 {added_count} 步 · 去重 {removed_count} 步）",
+    )
+    save_guide(guide)
+    return guide

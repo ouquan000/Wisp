@@ -38,6 +38,7 @@ from core.guide_store import (
 from core.ingest import ingest_video
 from core.planner import plan_guide
 from core.profiles import list_profiles
+from core.reviewer import review_and_enrich_guide
 
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
@@ -68,13 +69,50 @@ def _run_import_job(job_id: str, source: str, profile_id: str, use_cookies: bool
             progress_cb=on_progress,
         )
         guide = plan_guide(ingest, profile_id=profile_id, progress_cb=on_progress)
+        score = guide.audit.get("score") if isinstance(guide.audit, dict) else None
+        score_txt = f" · 质检 {score} 分" if score is not None else ""
+        extra = f"（已自动新建 {guide.profile_id} 卡带！）" if ingest.profile_auto_created else ""
         _set_job(
             job_id,
             status="done",
             stage="done",
             pct=100,
-            message=f"备课完成！共拆出 {len(guide.steps)} 个步骤。",
+            message=f"备课完成！共拆出 {len(guide.steps)} 步{score_txt}{extra}",
             guide_id=guide.id,
+            profile_created=ingest.profile_auto_created,
+            resolved_profile_id=ingest.resolved_profile_id,
+        )
+    except Exception as exc:
+        _set_job(
+            job_id,
+            status="error",
+            stage="error",
+            pct=0,
+            error=str(exc),
+        )
+
+
+def _run_review_job(job_id: str, guide_id: str) -> None:
+    def on_progress(stage: str, pct: int, message: str) -> None:
+        _set_job(job_id, status="running", stage=stage, pct=pct, message=message)
+
+    try:
+        guide = load_guide(guide_id)
+        on_progress("reviewing", 25, "正在检查标黄步骤与时间空档...")
+        reviewed = review_and_enrich_guide(guide, progress_cb=on_progress)
+        a = reviewed.audit or {}
+        score = a.get("score")
+        score_txt = f"{score}/100 分" if score is not None else "完成"
+        _set_job(
+            job_id,
+            status="done",
+            stage="done",
+            pct=100,
+            message=(
+                f"双模型复检完成（{score_txt}）：补参数 {a.get('patched_count', 0)} 处 · "
+                f"补漏 {a.get('added_count', 0)} 步 · 去重 {a.get('removed_count', 0)} 步"
+            ),
+            guide_id=reviewed.id,
         )
     except Exception as exc:
         _set_job(
@@ -172,6 +210,19 @@ def build_http_app() -> bottle.Bottle:
     def api_guide_frames(guide_id: str):
         return {"frames": list_guide_frames(guide_id)}
 
+    @app.post("/api/guides/<guide_id>/review")
+    def api_review_guide(guide_id: str):
+        try:
+            load_guide(guide_id)
+        except FileNotFoundError as exc:
+            bottle.response.status = 404
+            return {"error": str(exc)}
+        job_id = uuid.uuid4().hex[:12]
+        _set_job(job_id, status="running", stage="reviewing", pct=10, message="正在唤醒二号质检官...")
+        t = threading.Thread(target=_run_review_job, args=(job_id, guide_id), daemon=True)
+        t.start()
+        return {"job_id": job_id}
+
     @app.post("/api/import")
     def api_import():
         payload = bottle.request.json or {}
@@ -179,7 +230,7 @@ def build_http_app() -> bottle.Bottle:
         if not source:
             bottle.response.status = 400
             return {"error": "请输入 B 站链接、BV 号或本地视频路径。"}
-        profile_id = str(payload.get("profile_id", "ae")).strip()
+        profile_id = str(payload.get("profile_id", "auto")).strip() or "auto"
         use_cookies = bool(payload.get("use_cookies", True))
 
         job_id = uuid.uuid4().hex[:12]

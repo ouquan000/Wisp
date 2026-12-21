@@ -110,7 +110,8 @@ class Guide:
     prerequisites: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     steps: list[GuideStep] = field(default_factory=list)
-    schema_version: str = "1.0"
+    audit: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = "1.1"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,6 +141,7 @@ class Guide:
             prerequisites=[str(x).strip() for x in (data.get("prerequisites") or []) if str(x).strip()],
             warnings=[str(x).strip() for x in (data.get("warnings") or []) if str(x).strip()],
             steps=steps,
+            audit=dict(data.get("audit") or {}) if isinstance(data.get("audit"), dict) else {},
         )
 
     def render_markdown(self) -> str:
@@ -159,6 +161,27 @@ class Guide:
 
         if self.summary:
             lines.extend(["> " + self.summary, ""])
+
+        if self.audit:
+            score = self.audit.get("score")
+            reviewer = self.audit.get("reviewer_model", "")
+            note = self.audit.get("coverage_note", "")
+            patched = int(self.audit.get("patched_count", 0) or 0)
+            added = int(self.audit.get("added_count", 0) or 0)
+            removed = int(self.audit.get("removed_count", 0) or 0)
+            lines.append("## 自动质检报告")
+            stat_bits = []
+            if score is not None:
+                stat_bits.append(f"**健康分**：{score}/100")
+            if reviewer:
+                stat_bits.append(f"**审稿模型**：`{reviewer}`")
+            stat_bits.append(f"**自动修补**：补参数 {patched} 处 · 补漏步 {added} 步 · 去重 {removed} 步")
+            lines.append("- " + " · ".join(stat_bits))
+            if note:
+                lines.append(f"- **覆盖评估**：{note}")
+            for issue in self.audit.get("remaining_issues") or []:
+                lines.append(f"- ⚠️ {issue}")
+            lines.append("")
 
         if self.warnings:
             lines.append("## 备课提醒")

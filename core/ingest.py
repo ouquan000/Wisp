@@ -27,6 +27,7 @@ from config import (
 from core.frame_ocr import extract_frames_panel_ocr, extract_hardcoded_subtitles
 from core.guide_store import guide_dir, sanitize_guide_id
 from core.models import format_timestamp
+from core.profile_auto import detect_or_create_profile
 from core.profiles import load_profile
 
 ProgressCallback = Callable[[str, int, str], None]
@@ -60,6 +61,10 @@ class IngestResult:
     warnings: list[str] = field(default_factory=list)
     guide_folder: Path = field(default_factory=Path)
     staging_frames_dir: Path | None = None
+    video_path: Path | None = None
+    resolved_profile_id: str = "ae"
+    profile_auto_created: bool = False
+    profile_reason: str = ""
 
 
 def _yt_dlp_exe() -> str:
@@ -510,8 +515,9 @@ def ingest_video(
             progress_cb(stage, pct, msg)
 
     source, is_local = normalize_source_input(raw_source)
-    profile = load_profile(profile_id)
     warnings: list[str] = []
+    description = ""
+    tags: list[str] = []
 
     if is_local:
         video_path = Path(source)
@@ -578,12 +584,37 @@ def ingest_video(
         if resolved_part and resolved_part > 1 and f"P{resolved_part}" not in title.upper():
             title = f"{title} (P{resolved_part})"
         uploader = str(info.get("uploader") or info.get("channel") or "").strip()
+        description = str(info.get("description") or "").strip()
+        raw_tags = info.get("tags") or []
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
         raw_web_url = str(info.get("webpage_url") or source).strip()
         source = _clean_bilibili_url(raw_web_url, resolved_bvid, resolved_part)
 
         duration_sec = float(info.get("duration") or 0.0) or _probe_duration(video_path)
         subtitle_source, subtitles_text = _pick_best_subtitle(dl_dir)
-        report("download", 38, f"视频已就绪（{format_timestamp(duration_sec)}），外挂字幕：{subtitle_source}")
+        report("download", 36, f"视频已就绪（{format_timestamp(duration_sec)}），外挂字幕：{subtitle_source}")
+
+    # Resolve profile: auto-detect existing cartridge or synthesize a new domain cartridge
+    req_pid = (profile_id or "auto").strip().lower()
+    profile_auto_created = False
+    profile_reason = ""
+    if req_pid == "auto":
+        report("routing", 39, "正在自动识别教程所属软件/领域（新领域会自动生成卡带）...")
+        profile, profile_auto_created, profile_reason = detect_or_create_profile(
+            title=title,
+            description=description,
+            tags=tags,
+            video_path=video_path,
+            duration_sec=duration_sec,
+            ffmpeg_exe=_ffmpeg_exe(),
+        )
+        if profile_auto_created:
+            report("routing", 40, f"✨ 发现新领域！已自动生成卡带：{profile['name']} ({profile['id']})")
+        else:
+            report("routing", 40, f"已自动匹配卡带：{profile['name']} ({profile['id']})")
+    else:
+        profile = load_profile(req_pid)
+    resolved_profile_id = str(profile.get("id", "ae"))
 
     gdir = guide_dir(guide_id)
     gdir.mkdir(parents=True, exist_ok=True)
@@ -644,4 +675,8 @@ def ingest_video(
         warnings=warnings,
         guide_folder=gdir,
         staging_frames_dir=staging_dir,
+        video_path=video_path,
+        resolved_profile_id=resolved_profile_id,
+        profile_auto_created=profile_auto_created,
+        profile_reason=profile_reason,
     )

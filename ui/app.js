@@ -10,18 +10,20 @@
   const STAGE_LABELS = {
     queued: "排队中",
     download: "抓取视频与字幕",
+    routing: "自动识别领域与卡带",
     subtitles: "读取画面硬字幕",
     keyframes: "智能抽取关键帧",
     ocr: "本地抄录参数面板",
     planning: "大肥鱼看图拆步骤",
+    reviewing: "二号质检官交叉审稿",
     saving: "生成图文笔记",
-    done: "备课完成",
+    done: "全部完成",
     error: "出现异常",
   };
 
   const state = {
     profiles: [],
-    selectedProfileId: "ae",
+    selectedProfileId: "auto",
     guides: [],
     currentGuide: null,
     currentFrames: [],
@@ -60,6 +62,10 @@
   }
 
   function applyProfileAccent(profileId) {
+    if (profileId === "auto") {
+      document.documentElement.style.setProperty("--accent", "#4FD1C5");
+      return;
+    }
     const prof = state.profiles.find((p) => p.id === profileId);
     const accent = (prof && prof.accent) || "#4FD1C5";
     document.documentElement.style.setProperty("--accent", accent);
@@ -68,13 +74,33 @@
   function renderProfiles() {
     const host = $("profile-pills");
     host.innerHTML = "";
+
+    const autoBtn = document.createElement("button");
+    autoBtn.type = "button";
+    autoBtn.className = "profile-pill" + (state.selectedProfileId === "auto" ? " active" : "");
+    autoBtn.textContent = "✨ 自动识别";
+    autoBtn.title = "自动判断视频软件/领域，遇到新领域自动生成专属卡带";
+    autoBtn.addEventListener("click", () => {
+      state.selectedProfileId = "auto";
+      applyProfileAccent("auto");
+      renderProfiles();
+    });
+    host.appendChild(autoBtn);
+
     state.profiles.forEach((p) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "profile-pill" + (p.id === state.selectedProfileId ? " active" : "");
-      const shortName = p.id === "ae" ? "AE" : p.id === "blender" ? "Blender" : p.id === "houdini" ? "Houdini" : p.name;
+      const shortName =
+        p.id === "ae"
+          ? "AE"
+          : p.id === "blender"
+            ? "Blender"
+            : p.id === "houdini"
+              ? "Houdini"
+              : p.name;
       btn.textContent = shortName;
-      btn.title = `${p.name} ${p.version || ""}`.trim();
+      btn.title = `${p.name} ${p.version || ""}${p.auto_generated ? " · 自动生成" : ""}`.trim();
       btn.addEventListener("click", () => {
         state.selectedProfileId = p.id;
         applyProfileAccent(p.id);
@@ -115,6 +141,13 @@
       const stepsSpan = document.createElement("span");
       stepsSpan.textContent = `${g.step_count} 步 · ${formatDuration(g.duration_sec)}`;
       meta.append(tag, stepsSpan);
+
+      if (typeof g.audit_score === "number") {
+        const sc = document.createElement("span");
+        sc.className = "audit-dot";
+        sc.textContent = `${g.audit_score}分`;
+        meta.appendChild(sc);
+      }
 
       if (g.review_count > 0) {
         const rev = document.createElement("span");
@@ -165,6 +198,44 @@
       span.textContent = t;
       meta.appendChild(span);
     });
+
+    const auditHost = $("gv-audit");
+    const audit = guide.audit || {};
+    if (audit && (typeof audit.score === "number" || audit.coverage_note)) {
+      auditHost.classList.remove("hidden");
+      auditHost.innerHTML = "";
+      const head = document.createElement("div");
+      head.className = "audit-head";
+      const badge = document.createElement("span");
+      badge.className = "audit-score-pill";
+      badge.textContent =
+        typeof audit.score === "number" ? `质检健康分 ${audit.score}/100` : "自动质检";
+      const stats = document.createElement("span");
+      stats.className = "audit-stats";
+      const revName = (audit.reviewer_model || "").split(":").pop() || "二号模型";
+      stats.textContent = `审稿：${revName} · 补参数 ${audit.patched_count || 0} · 补漏 ${audit.added_count || 0} · 去重 ${audit.removed_count || 0}`;
+      head.append(badge, stats);
+      auditHost.appendChild(head);
+
+      if (audit.coverage_note) {
+        const note = document.createElement("p");
+        note.className = "audit-note";
+        note.textContent = audit.coverage_note;
+        auditHost.appendChild(note);
+      }
+      if ((audit.remaining_issues || []).length) {
+        const ul = document.createElement("ul");
+        ul.className = "audit-issues";
+        audit.remaining_issues.forEach((iss) => {
+          const li = document.createElement("li");
+          li.textContent = iss;
+          ul.appendChild(li);
+        });
+        auditHost.appendChild(ul);
+      }
+    } else {
+      auditHost.classList.add("hidden");
+    }
 
     const warnHost = $("gv-warnings");
     warnHost.innerHTML = "";
@@ -599,6 +670,11 @@
         if (job.status === "done") {
           setImportingUI(false);
           $("source-input").value = "";
+          if (job.profile_created) {
+            const profData = await window.wispApi.listProfiles();
+            state.profiles = profData.profiles || [];
+            renderProfiles();
+          }
           await refreshBookshelfOnly();
           if (job.guide_id) {
             await openGuide(job.guide_id);
@@ -665,6 +741,20 @@
       window.wispApi.openExternalUrl(state.currentGuide.source_url).catch((e) => showError(e.message));
     });
 
+    $("btn-review-guide").addEventListener("click", async () => {
+      if (!state.currentGuide || state.activeJobId) return;
+      hideError();
+      setImportingUI(true, "reviewing", 10, "正在召唤二号质检官交叉复检并精准补拍...");
+      try {
+        const { job_id } = await window.wispApi.reviewGuide(state.currentGuide.id);
+        state.activeJobId = job_id;
+        pollJob(job_id);
+      } catch (err) {
+        setImportingUI(false);
+        showError(err.message);
+      }
+    });
+
     $("btn-filter-review").addEventListener("click", () => {
       state.onlyReview = !state.onlyReview;
       renderGuideView();
@@ -714,10 +804,8 @@
         window.wispApi.listGuides(),
       ]);
       state.profiles = profData.profiles || [];
-      if (state.profiles.length) {
-        state.selectedProfileId = state.profiles[0].id;
-        applyProfileAccent(state.selectedProfileId);
-      }
+      state.selectedProfileId = "auto";
+      applyProfileAccent("auto");
       renderProfiles();
 
       state.guides = guideData.guides || [];
