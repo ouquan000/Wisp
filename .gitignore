@@ -1,24 +1,63 @@
-# Python
+# Python 依赖与构建产物
 .venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
 *$py.class
+*.pyo
+*.pyd
+*.so
 *.egg-info/
+.eggs/
+eggs/
+*.egg
+wheels/
+*.whl
 dist/
 build/
+*.spec
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+node_modules/
 
-# 本地密钥与个人配置
+# 本地密钥、Token、环境变量与个人配置
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets.json
+secrets.yaml
+secrets.yml
+secrets.toml
+credentials.json
+token.json
 config.local.json
-cookies.txt
+*.local.json
+*cookies*.txt
+cookies.json
 
-# 运行缓存与大文件（视频、音频、临时截图、用户本地导入的教程笔记）
+# 运行缓存、私人数据与大文件（视频、音频、临时截图、本地数据库、导入的教程笔记）
 work/
 cache/
+.cache/
 downloads/
+tmp/
+temp/
+logs/
 guides/*
 !guides/.gitkeep
+*.sqlite
+*.sqlite3
+*.db
 *.mp4
 *.mkv
 *.flv
@@ -31,9 +70,14 @@ guides/*
 *.ass
 *.tmp
 *.log
+*.bak
+*.swp
+*.swo
 
 # IDE / OS
 .vscode/
 .idea/
+*.sublime-*
 .DS_Store
 Thumbs.db
+desktop.ini
