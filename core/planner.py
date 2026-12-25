@@ -196,7 +196,12 @@ def _build_system_prompt(profile: dict[str, Any], chunk_note: str = "") -> str:
    - `"icon"`：点击固定无文字小图标（`target` 填图标含义，如 `3D图层开关`、`关键帧秒表`）
    - `"hint"`：导入素材、3D 视口选点、曲线拖拽、节点连线、自由审美调整等不适合靠单次按钮定位的步骤
 6. **截图路径与时间必须严格一致**：每步的 `"frame_file"` 必须原样取自输入中提供的真实路径，且 `"timestamp_sec"` 必须与该帧实际时间接近，严禁张冠李戴。
-7. **只输出纯 JSON 对象**，不要包含任何 Markdown 解释文字。
+7. **结构化助教字段（可选，有证据才填，绝不硬编）**：
+   - `"goal"`：一句话说清本步要达成的操作目标。
+   - `"ui_path"`：有序分级界面路径数组（如 `["Offsetting", "Collisions and Limits", "Detect Collisions"]`），没有明确折叠层级时留空数组 `[]`。
+   - `"principle"`：通俗解释本步原理及对画面/几何的影响（可替代或补充 `reason`）。
+   - `"expected_state"`：用于本地只读核验的结构化预期，**必须严格区分 `required`（必要条件）与 `adjustable`（可自由调节项）**；若画面与字幕缺少确切证据（例如看不清节点类型、端口或参数名），**必须留空字典 `{{}}`**，严禁猜测硬编！
+8. **只输出纯 JSON 对象**，不要包含任何 Markdown 解释文字。
 
 JSON 结构模板：
 {{
@@ -211,11 +216,28 @@ JSON 结构模板：
       "action_type": "quick_search",
       "target": "高斯模糊",
       "panel": "效果控件",
+      "goal": "本步要达成的操作目标（可选）",
+      "ui_path": ["父级折叠页", "子级参数名"],
       "params": [
         {{"name": "模糊度", "value": "28.5", "note": "可按画面大小微调"}}
       ],
       "instruction": "清晰、口语化的一两句操作指导，让人一看就会做。",
       "reason": "一句话解释为什么要做这一步（可选）",
+      "principle": "通俗原理解释（可选，留空可回退 reason）",
+      "expected_state": {{
+        "context": "可选节点上下文说明",
+        "required": {{
+          "node_types": ["节点类型名（有确切证据再填）"],
+          "connections": [{{"from_type": "上游节点", "from_output": 0, "to_type": "下游节点", "to_input": 0}}],
+          "display_node_type": "",
+          "params": [{{"node_type": "节点类型", "parm": "参数内部名", "expected": true, "op": "truthy", "label": "显示名"}}]
+        }},
+        "adjustable": [
+          {{"node_type": "节点类型", "parm": "可自由调节参数名", "reference": 0.05, "min": 0.01, "max": 0.2, "label": "显示名", "note": "按模型尺寸自由调整"}}
+        ],
+        "alternatives": [],
+        "check_target_parm": {{}}
+      }},
       "frame_file": "frames/frame_003_00m12s.jpg",
       "needs_review": false,
       "review_note": ""
@@ -380,6 +402,9 @@ def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> lis
                     step.frame_file = near.rel_path
 
         step.timestamp_label = format_timestamp(step.timestamp_sec)
+        # Preserve hierarchical ui_path (clean whitespace without dropping entries)
+        if step.ui_path:
+            step.ui_path = [str(seg).strip() for seg in step.ui_path if str(seg).strip()]
 
         # 2. Enforce clean single UI label for ocr_text targets (Step 2 compatibility)
         if step.action_type == "ocr_text":
@@ -387,12 +412,15 @@ def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> lis
             if not tgt:
                 step.action_type = "hint"
             elif _INVALID_OCR_TARGET_RE.search(tgt) or len(tgt) > 16:
-                # If model wrote "A/B/C" or a descriptive sentence, prefer first param name or downgrade to hint
+                # If model wrote "A/B/C" or a descriptive sentence, prefer leaf of ui_path or first param name
+                leaf = step.ui_path[-1] if step.ui_path else ""
                 first_param = next(
                     (p.name.strip() for p in step.params if p.name.strip() and len(p.name.strip()) <= 14),
                     "",
                 )
-                if first_param and not _INVALID_OCR_TARGET_RE.search(first_param):
+                if leaf and len(leaf) <= 24 and not _INVALID_OCR_TARGET_RE.search(leaf):
+                    step.target = leaf
+                elif first_param and not _INVALID_OCR_TARGET_RE.search(first_param):
                     step.target = first_param
                 else:
                     step.action_type = "hint"
@@ -411,11 +439,28 @@ def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> lis
             title_sim = SequenceMatcher(None, step.title, prev.title).ratio()
             instr_sim = SequenceMatcher(None, step.instruction, prev.instruction).ratio()
             if (same_time or same_frame) and (same_target or title_sim >= 0.55 or instr_sim >= 0.55):
-                # Keep the richer version (more params or longer instruction)
+                # Keep the richer version while preserving ui_path / goal / principle / expected_state
                 if len(step.params) > len(prev.params) or (
                     len(step.params) == len(prev.params) and len(step.instruction) > len(prev.instruction)
                 ):
+                    if not step.ui_path and prev.ui_path:
+                        step.ui_path = list(prev.ui_path)
+                    if not step.goal and prev.goal:
+                        step.goal = prev.goal
+                    if not step.principle and prev.principle:
+                        step.principle = prev.principle
+                    if not step.expected_state and prev.expected_state:
+                        step.expected_state = dict(prev.expected_state)
                     deduped[-1] = step
+                else:
+                    if not prev.ui_path and step.ui_path:
+                        prev.ui_path = list(step.ui_path)
+                    if not prev.goal and step.goal:
+                        prev.goal = step.goal
+                    if not prev.principle and step.principle:
+                        prev.principle = step.principle
+                    if not prev.expected_state and step.expected_state:
+                        prev.expected_state = dict(step.expected_state)
                 continue
         deduped.append(step)
 

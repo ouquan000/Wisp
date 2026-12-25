@@ -33,6 +33,9 @@ from core.profiles import load_profile
 ProgressCallback = Callable[[str, int, str], None]
 
 BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
+YOUTUBE_ID_RE = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|embed/))([A-Za-z0-9_-]{11})"
+)
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 SRT_TS_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})")
@@ -125,6 +128,20 @@ def _clean_bilibili_url(url: str, bvid: str | None, part: int | None) -> str:
     return base
 
 
+def _extract_youtube_id(url: str) -> str | None:
+    m = YOUTUBE_ID_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def _clean_youtube_url(yt_id: str) -> str:
+    return f"https://youtu.be/{yt_id}"
+
+
+def _is_youtube_url(url: str) -> bool:
+    low = (url or "").lower()
+    return bool(_extract_youtube_id(url)) or "youtube.com" in low or "youtu.be" in low
+
+
 def _find_cached_video(dl_dir: Path) -> Path | None:
     if not dl_dir.exists():
         return None
@@ -181,6 +198,9 @@ def normalize_source_input(raw_input: str) -> tuple[str, bool]:
     url_match = URL_RE.search(text)
     if url_match:
         resolved = _resolve_b23_shortlink(url_match.group(0))
+        yt_id = _extract_youtube_id(resolved)
+        if yt_id:
+            return _clean_youtube_url(yt_id), False
         return resolved, False
 
     bv_match = BVID_RE.search(text)
@@ -451,6 +471,11 @@ def _download_with_ytdlp(
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run yt-dlp to download <=720p video + subtitles + info.json with cookie fallback."""
     warnings: list[str] = []
+    sub_langs = (
+        "en,en-orig,zh-Hans,zh-CN"
+        if _is_youtube_url(url)
+        else "zh.*,ai-zh,en.*,all,-danmaku"
+    )
     base_cmd = [
         _yt_dlp_exe(),
         "--no-playlist",
@@ -458,7 +483,7 @@ def _download_with_ytdlp(
         "--write-subs",
         "--write-auto-subs",
         "--sub-langs",
-        "zh.*,ai-zh,en.*,all,-danmaku",
+        sub_langs,
         "-f",
         f"bv*[height<={MAX_VIDEO_HEIGHT}]+ba/b[height<={MAX_VIDEO_HEIGHT}]/b",
         "--merge-output-format",
@@ -532,15 +557,18 @@ def ingest_video(
         bv_match = BVID_RE.search(source)
         part_num = _extract_part_number(source)
         bvid = bv_match.group(1) if bv_match else None
+        yt_id = None if bvid else _extract_youtube_id(source)
         if bvid:
             temp_key = f"{bvid}_p{part_num}" if (part_num and part_num > 1) else bvid
+        elif yt_id:
+            temp_key = f"yt_{yt_id}"
         else:
             temp_key = "dl_tmp"
 
         dl_dir = WORK_DIR / "downloads" / sanitize_guide_id(temp_key)
         cached_video = None if force_redownload else _find_cached_video(dl_dir)
 
-        if cached_video is not None and bvid:
+        if cached_video is not None and (bvid or yt_id):
             report("download", 24, f"命中本机视频缓存，跳过重复下载：{cached_video.name}")
             video_path = cached_video
         else:
@@ -569,14 +597,19 @@ def ingest_video(
             except Exception:
                 info = {}
 
-        raw_id = str(info.get("id") or (bvid if bvid else "bili_video"))
+        raw_id = str(info.get("id") or (bvid if bvid else (yt_id if yt_id else "bili_video")))
         bv_in_info = BVID_RE.search(raw_id) or BVID_RE.search(str(info.get("webpage_url", ""))) or bv_match
         resolved_bvid = bv_in_info.group(1) if bv_in_info else None
         resolved_part = part_num or _extract_part_number(raw_id) or _extract_part_number(str(info.get("webpage_url", "")))
+        resolved_yt_id = None if resolved_bvid else (
+            yt_id or _extract_youtube_id(str(info.get("webpage_url", "")))
+        )
 
         if resolved_bvid:
             gid_base = f"{resolved_bvid}_p{resolved_part}" if (resolved_part and resolved_part > 1) else resolved_bvid
             guide_id = sanitize_guide_id(gid_base)
+        elif resolved_yt_id:
+            guide_id = sanitize_guide_id(f"yt_{resolved_yt_id}")
         else:
             guide_id = sanitize_guide_id(raw_id)
 
@@ -588,7 +621,12 @@ def ingest_video(
         raw_tags = info.get("tags") or []
         tags = [str(t).strip() for t in raw_tags if str(t).strip()]
         raw_web_url = str(info.get("webpage_url") or source).strip()
-        source = _clean_bilibili_url(raw_web_url, resolved_bvid, resolved_part)
+        if resolved_bvid:
+            source = _clean_bilibili_url(raw_web_url, resolved_bvid, resolved_part)
+        elif resolved_yt_id:
+            source = _clean_youtube_url(resolved_yt_id)
+        else:
+            source = raw_web_url
 
         duration_sec = float(info.get("duration") or 0.0) or _probe_duration(video_path)
         subtitle_source, subtitles_text = _pick_best_subtitle(dl_dir)

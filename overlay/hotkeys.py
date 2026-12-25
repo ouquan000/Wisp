@@ -1,4 +1,4 @@
-"""Global non-blocking keyboard listener for Wisp overlay (0ms hotkey completion & spotlight hold).
+"""Global non-blocking keyboard listener for Wisp overlay (0ms hotkey detection & spotlight hold).
 
 Uses Windows virtual-key codes (vk) so Ctrl+<letter> combinations are matched accurately
 without getting mangled into ASCII control codes, and never blocks or consumes events
@@ -122,7 +122,7 @@ def _normalize_pynput_key(key: keyboard.Key | keyboard.KeyCode) -> tuple[str | N
 
 
 class GlobalHotkeyMonitor:
-    """Listens for step hotkey completion, navigation hotkeys, and hold-to-spotlight."""
+    """Listens for step hotkey detection, navigation/check hotkeys, and hold-to-spotlight."""
 
     def __init__(
         self,
@@ -133,6 +133,8 @@ class GlobalHotkeyMonitor:
         on_copy: Callable[[], None],
         on_spotlight: Callable[[bool], None],
         on_quit: Callable[[], None],
+        on_check_step: Callable[[], None] | None = None,
+        can_trigger_step_hotkey: Callable[[], bool] | None = None,
     ) -> None:
         self._on_step_hotkey = on_step_hotkey
         self._on_next = on_next
@@ -141,6 +143,8 @@ class GlobalHotkeyMonitor:
         self._on_copy = on_copy
         self._on_spotlight = on_spotlight
         self._on_quit = on_quit
+        self._on_check_step = on_check_step
+        self._can_trigger_step_hotkey = can_trigger_step_hotkey
 
         self._lock = threading.Lock()
         self._active_mods: set[str] = set()
@@ -183,6 +187,7 @@ class GlobalHotkeyMonitor:
         mod, main = _normalize_pynput_key(key)
         fire_cb: Callable[[], None] | None = None
         spotlight_change: bool | None = None
+        step_hotkey_matched = False
 
         with self._lock:
             if mod:
@@ -200,7 +205,7 @@ class GlobalHotkeyMonitor:
                     self._spotlight_active = True
                     spotlight_change = True
 
-            # 2. Global Wisp controls (Alt + Right/Left/R/C/Esc)
+            # 2. Global Wisp controls (Alt + Right/Left/R/K/C/Esc)
             elif mods_now == frozenset({"alt"}) and main in ("right", "n"):
                 if self._debounced("next"):
                     fire_cb = self._on_next
@@ -210,6 +215,9 @@ class GlobalHotkeyMonitor:
             elif mods_now == frozenset({"alt"}) and main == "r":
                 if self._debounced("relocate", 0.35):
                     fire_cb = self._on_relocate
+            elif mods_now == frozenset({"alt"}) and main == "k":
+                if self._on_check_step is not None and self._debounced("check_step", 0.35):
+                    fire_cb = self._on_check_step
             elif mods_now == frozenset({"alt"}) and main == "c":
                 if self._debounced("copy"):
                     fire_cb = self._on_copy
@@ -217,14 +225,25 @@ class GlobalHotkeyMonitor:
                 if self._debounced("quit"):
                     fire_cb = self._on_quit
 
-            # 3. Step target hotkey / quick_search trigger (0ms instant completion)
+            # 3. Step target hotkey / quick_search trigger (guarded by foreground check)
             elif self._expected_combo is not None:
                 exp_mods, exp_key = self._expected_combo
                 if main == exp_key and exp_mods.issubset(mods_now):
                     # Require exact match for non-empty modifiers, or no Ctrl/Alt when expecting bare letter
                     if exp_mods == mods_now or (not exp_mods and not (mods_now & {"ctrl", "alt"})):
-                        if self._debounced("step_hotkey", 0.35):
-                            fire_cb = self._on_step_hotkey
+                        step_hotkey_matched = True
+
+        if step_hotkey_matched:
+            allowed = True
+            if self._can_trigger_step_hotkey is not None:
+                try:
+                    allowed = bool(self._can_trigger_step_hotkey())
+                except Exception:
+                    allowed = False
+            if allowed:
+                with self._lock:
+                    if self._debounced("step_hotkey", 0.35):
+                        fire_cb = self._on_step_hotkey
 
         if spotlight_change is not None:
             try:

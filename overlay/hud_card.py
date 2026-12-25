@@ -26,6 +26,19 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 
+# Feedback status palette: reasonable_deviation uses encouraging cyan-blue (never error red)
+_FEEDBACK_STYLES: dict[str, tuple[str, str, str, str]] = {
+    # status: (badge_text, badge_bg, badge_fg, border_hex)
+    "matched": ("✓ 已达成", "#163526", "#68D391", "#276749"),
+    "reasonable_deviation": ("✦ 合理微调", "#143044", "#63B3ED", "#2B6CB0"),
+    "inconclusive": ("◐ 暂未判定", "#332E1C", "#ECC94B", "#744210"),
+    "wrong_connection": ("⚠ 连线有误", "#3A2224", "#FEB2B2", "#9B2C2C"),
+    "missing_param": ("⚠ 参数未改", "#3A2918", "#F6AD55", "#9C4221"),
+    "disconnected": ("⚠ 未连接", "#3A2224", "#FEB2B2", "#9B2C2C"),
+    "warning_or_error": ("⚠ 节点告警", "#3A2224", "#FC8181", "#9B2C2C"),
+    "checking": ("⏳ 核验中", "#1D2634", "#90CDF4", "#2C5282"),
+}
+
 
 def _setup_window_noactivate(tk_win: tk.Tk | tk.Toplevel) -> int:
     """Apply WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW before mapping so the HUD never steals focus."""
@@ -93,6 +106,7 @@ class WispHudCard:
         on_relocate: Callable[[], None],
         on_toggle_spotlight: Callable[[], None],
         on_quit: Callable[[], None],
+        on_check_step: Callable[[], None] | None = None,
     ) -> None:
         self.root = root
         self.guide_folder = guide_folder
@@ -102,6 +116,7 @@ class WispHudCard:
         self._on_relocate = on_relocate
         self._on_toggle_spotlight = on_toggle_spotlight
         self._on_quit = on_quit
+        self._on_check_step = on_check_step
 
         self._collapsed = False
         self._thumb_photo: ImageTk.PhotoImage | None = None
@@ -142,7 +157,7 @@ class WispHudCard:
         card_w = 396
         x0 = max(20, sw - card_w - 32)
         y0 = 56
-        r.geometry(f"{card_w}x520+{x0}+{y0}")
+        r.geometry(f"{card_w}x540+{x0}+{y0}")
 
         # Outer 1px border frame
         outer = tk.Frame(r, bg=self._bg, padx=14, pady=12)
@@ -245,6 +260,18 @@ class WispHudCard:
         )
         self._lbl_title.pack(fill="x")
 
+        # Optional step goal (shown when step.goal is non-empty)
+        self._lbl_goal = tk.Label(
+            self._body,
+            text="",
+            bg=self._bg,
+            fg="#81E6D9",
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=342,
+        )
+
         # Badges row (action + target + panel)
         self._badges_frame = tk.Frame(self._body, bg=self._bg)
         self._badges_frame.pack(fill="x", pady=(5, 7))
@@ -260,11 +287,76 @@ class WispHudCard:
             justify="left",
             wraplength=342,
         )
-        self._lbl_instr.pack(fill="x", pady=(0, 8))
+        self._lbl_instr.pack(fill="x", pady=(0, 6))
 
         # Click-to-copy params container
         self._params_frame = tk.Frame(self._body, bg=self._bg)
-        self._params_frame.pack(fill="x", pady=(0, 8))
+        self._params_frame.pack(fill="x", pady=(0, 6))
+
+        # Optional step principle (shown when step.principle or step.reason is non-empty)
+        self._lbl_principle = tk.Label(
+            self._body,
+            text="",
+            bg=self._card,
+            fg="#B7C4D6",
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=334,
+            padx=8,
+            pady=4,
+        )
+
+        # Tutor check feedback container (hidden until set_feedback is called)
+        self._feedback_frame = tk.Frame(self._body, bg=self._border, padx=1, pady=1)
+        self._feedback_inner = tk.Frame(self._feedback_frame, bg=self._card, padx=9, pady=7)
+        self._feedback_inner.pack(fill="both", expand=True)
+
+        fb_top = tk.Frame(self._feedback_inner, bg=self._card)
+        fb_top.pack(fill="x")
+        self._fb_badge = tk.Label(
+            fb_top,
+            text="",
+            bg=self._card_hi,
+            fg=self.accent,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self._fb_badge.pack(side="left", padx=(0, 6))
+
+        self._fb_headline = tk.Label(
+            fb_top,
+            text="",
+            bg=self._card,
+            fg=self._fg,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=220,
+        )
+        self._fb_headline.pack(side="left", fill="x", expand=True)
+
+        self._fb_source = tk.Label(
+            fb_top,
+            text="",
+            bg=self._card,
+            fg="#6E7A8D",
+            font=("Microsoft YaHei UI", 7),
+        )
+        self._fb_source.pack(side="right")
+
+        self._fb_detail = tk.Label(
+            self._feedback_inner,
+            text="",
+            bg=self._card,
+            fg="#CBD5E0",
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=332,
+        )
+        self._fb_detail.pack(fill="x", pady=(4, 0))
 
         # Reference thumbnail container
         self._thumb_frame = tk.Frame(self._body, bg=self._card, bd=1, relief="flat")
@@ -286,8 +378,25 @@ class WispHudCard:
         self._thumb_cap.pack(fill="x")
 
         # --- Footer Controls (always visible even when collapsed) ---
+        check_row = tk.Frame(outer, bg=self._bg)
+        check_row.pack(fill="x", pady=(8, 4))
+        self._btn_check = tk.Button(
+            check_row,
+            text="✓ 检查这一步  (Alt+K)",
+            command=self._handle_check_step,
+            bg="#1D2B38",
+            fg="#7CE3DA",
+            activebackground="#283E52",
+            activeforeground="#FFFFFF",
+            bd=0,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            cursor="hand2",
+            pady=6,
+        )
+        self._btn_check.pack(fill="x")
+
         controls = tk.Frame(outer, bg=self._bg)
-        controls.pack(fill="x", pady=(8, 4))
+        controls.pack(fill="x", pady=(2, 4))
 
         btn_prev = self._mk_btn(controls, "← 上一步", self._on_prev, accent=False)
         btn_prev.pack(side="left", fill="x", expand=True, padx=(0, 4))
@@ -303,7 +412,7 @@ class WispHudCard:
 
         self._lbl_hotkeys = tk.Label(
             outer,
-            text="Alt+←/→ 切步 · Alt+R 照亮 · 按住 Alt+S 聚光灯 · Alt+Esc 退",
+            text="Alt+←/→ 切步 · Alt+K 检查 · Alt+R 照亮 · Alt+S 聚光灯 · Alt+Esc 退",
             bg=self._bg,
             fg="#6E7A8D",
             font=("Microsoft YaHei UI", 8),
@@ -312,6 +421,10 @@ class WispHudCard:
         self._lbl_hotkeys.pack(fill="x", pady=(2, 0))
 
         _show_noactivate(r)
+
+    def _handle_check_step(self) -> None:
+        if self._on_check_step is not None:
+            self._on_check_step()
 
     def _mk_btn(self, parent: tk.Widget, text: str, cmd: Callable[[], None], accent: bool) -> tk.Button:
         bg = self.accent if accent else self._card_hi
@@ -352,12 +465,58 @@ class WispHudCard:
 
     def _fit_height(self) -> None:
         self.root.update_idletasks()
-        req_h = min(self.root.winfo_screenheight() - 120, max(118, self.root.winfo_reqheight()))
+        req_h = min(self.root.winfo_screenheight() - 120, max(136, self.root.winfo_reqheight()))
         x, y = self.root.winfo_x(), self.root.winfo_y()
         self.root.geometry(f"396x{req_h}+{x}+{y}")
 
     def set_status(self, text: str, color: str | None = None) -> None:
         self._status_bar.config(text=text, fg=color or self.accent)
+
+    def set_feedback(self, status: str, headline: str, detail: str, source: str = "") -> None:
+        """Render tutor check feedback inside the HUD card with status-aware non-punitive colors."""
+        badge_text, badge_bg, badge_fg, border_hex = _FEEDBACK_STYLES.get(
+            (status or "").strip().lower(),
+            ("● 核验反馈", self._card_hi, self.accent, self._border),
+        )
+        self._feedback_frame.config(bg=border_hex)
+        self._fb_badge.config(text=badge_text, bg=badge_bg, fg=badge_fg)
+        self._fb_headline.config(text=headline or badge_text)
+
+        src_label = ""
+        if source:
+            src_low = source.strip().lower()
+            if src_low in ("ai", "llm"):
+                src_label = "AI助教"
+            elif src_low in ("rule", "rules", "local", "local_fallback"):
+                src_label = "本地核验"
+            else:
+                src_label = source.strip()
+        self._fb_source.config(text=src_label)
+
+        clean_detail = (detail or "").strip()
+        if clean_detail:
+            self._fb_detail.config(text=clean_detail)
+            if not self._fb_detail.winfo_ismapped():
+                self._fb_detail.pack(fill="x", pady=(4, 0))
+        else:
+            self._fb_detail.pack_forget()
+
+        if not self._feedback_frame.winfo_ismapped():
+            if self._thumb_frame.winfo_ismapped():
+                self._feedback_frame.pack(fill="x", pady=(0, 6), before=self._thumb_frame)
+            else:
+                self._feedback_frame.pack(fill="x", pady=(0, 6))
+        self._fit_height()
+
+    def clear_feedback(self) -> None:
+        """Hide and clear any previous step check feedback."""
+        if self._feedback_frame.winfo_ismapped():
+            self._feedback_frame.pack_forget()
+        self._fb_badge.config(text="")
+        self._fb_headline.config(text="")
+        self._fb_source.config(text="")
+        self._fb_detail.config(text="")
+        self._fit_height()
 
     def render_step(self, step: GuideStep, total_steps: int) -> None:
         self._close_zoom_preview()
@@ -365,6 +524,16 @@ class WispHudCard:
             text=f"Wisp · STEP {step.index:02d} / {total_steps:02d}  [{step.timestamp_label}]"
         )
         self._lbl_title.config(text=step.title)
+
+        # Optional goal line
+        goal = str(getattr(step, "goal", "") or "").strip()
+        if goal:
+            self._lbl_goal.config(text=f"🎯 目标：{goal}")
+            if not self._lbl_goal.winfo_ismapped():
+                self._lbl_goal.pack(fill="x", pady=(3, 0), before=self._badges_frame)
+        else:
+            self._lbl_goal.pack_forget()
+
         self._lbl_instr.config(text=step.instruction or "对照下方原视频截图进行操作。")
 
         # Rebuild badges
@@ -450,6 +619,20 @@ class WispHudCard:
                     anchor="w",
                 ).pack(fill="x", pady=(2, 0))
 
+        # Optional principle / reason line
+        principle = str(getattr(step, "principle", "") or getattr(step, "reason", "") or "").strip()
+        if principle:
+            self._lbl_principle.config(text=f"💡 原理：{principle}")
+            if not self._lbl_principle.winfo_ismapped():
+                if self._feedback_frame.winfo_ismapped():
+                    self._lbl_principle.pack(fill="x", pady=(0, 6), before=self._feedback_frame)
+                elif self._thumb_frame.winfo_ismapped():
+                    self._lbl_principle.pack(fill="x", pady=(0, 6), before=self._thumb_frame)
+                else:
+                    self._lbl_principle.pack(fill="x", pady=(0, 6))
+        else:
+            self._lbl_principle.pack_forget()
+
         # Reference thumbnail
         self._current_frame_path = None
         if step.frame_file:
@@ -459,7 +642,7 @@ class WispHudCard:
                 try:
                     with Image.open(fp) as im:
                         rgb = im.convert("RGB")
-                        rgb.thumbnail((342, 186), Image.Resampling.LANCZOS)
+                        rgb.thumbnail((342, 176), Image.Resampling.LANCZOS)
                         self._thumb_photo = ImageTk.PhotoImage(rgb)
                         self._thumb_label.config(image=self._thumb_photo)
                         self._thumb_cap.config(text=f"原视频参照 [{step.timestamp_label}] · 点击放大")

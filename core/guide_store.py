@@ -94,6 +94,10 @@ def update_step(guide_id: str, step_index: int, patch: dict[str, Any]) -> Guide:
                 "panel",
                 "instruction",
                 "reason",
+                "goal",
+                "ui_path",
+                "expected_state",
+                "principle",
                 "params",
                 "frame_file",
                 "timestamp_sec",
@@ -103,6 +107,10 @@ def update_step(guide_id: str, step_index: int, patch: dict[str, Any]) -> Guide:
             ):
                 if key in patch:
                     merged[key] = patch[key]
+            if "principle" in patch and "reason" not in patch:
+                merged["reason"] = patch["principle"]
+            elif "reason" in patch and "principle" not in patch:
+                merged["principle"] = patch["reason"]
             guide.steps[idx] = GuideStep.from_dict(merged, default_index=step.index)
             save_guide(guide)
             return guide
