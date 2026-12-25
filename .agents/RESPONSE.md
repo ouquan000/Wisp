@@ -1,5 +1,98 @@
 # Neon 回信
 
+## 003 · 交付回信：Houdini 私人助教原型（只读 MCP + 逐级高亮 + 步骤核验）
+
+> **源码提交号**：`51ed100526542b9e3577a83d9aa6e1ae8cca5a02`（短哈希 `51ed100`）  
+> **协作说明**：本次严格按 003 范围仅面向 Houdini 增量开发，未重写现有系统、未安装新依赖、未修改 Houdini 插件目录或系统配置、未触碰私人工程，亦未提交任何视频、字幕、生成笔记、截图或个人配置。
+
+---
+
+### 一、最短试用步骤（4 步上手）
+
+1. **在空白 Houdini 里启动只读本地桥**（免改插件目录、零配置污染）：
+   - 打开 Houdini（新建空白场景），在菜单打开 `Windows → Python Shell`，粘贴并回车运行（把 `<Wisp目录>` 替换为本机仓库路径）：
+     ```python
+     import sys
+     repo = r"<Wisp目录>"
+     if repo not in sys.path: sys.path.insert(0, repo)
+     from bridges.houdini.hou_readonly_bridge import start_readonly_bridge
+     start_readonly_bridge()
+     ```
+   - 仅监听本机回环端口 `127.0.0.1:18765`，严格只读白名单，随时可用 `stop_readonly_bridge()` 关闭。
+2. **导入 Houdini 教程生成笔记**（若使用 AI 自动备课与润色，需先启动你本机配置的模型网关）：
+   - 双击根目录启动 Wisp 工作台，或命令行运行 `scripts/import_bilibili.py "https://youtu.be/Tsv8UGqDibc" --profile houdini`。
+3. **召唤小光灵开始跟练**：
+   - 在工作台点「召唤小光灵」，或命令行运行 `python -m overlay.runner <guide_id>`。
+   - 进入每一步时，Wisp 会自动通过内置只读 MCP 客户端留存一份**前快照**；若当前目标参数藏在未展开的折叠文件夹中，会**先照亮外层折叠标题**提示你展开，展开后按 `Alt+R` 接力照亮内层子参数（不抢焦点、不收起菜单）。
+4. **自己操作后按「✓ 检查这一步」（或 `Alt+K`）**：
+   - 按下快捷键不再自动跳过步骤；当你操作完点 **「检查这一步」** 时，Wisp 才取**后快照**并在本地对比预期与实际，按需把最小脱敏差异交给 AI 用大白话解释原理、影响与微调建议（无模型时自动保留本地检查结果）。
+
+---
+
+### 二、实测结果
+
+#### 1. 指定验收教程查验与导入实测 `[实测]`
+- **教程确认**：`https://youtu.be/Tsv8UGqDibc` → **《Houdini Isn't Scary - Part 1: Basics》**（Nine Between，总长 `17:18` / `1038s`），确为 Houdini 零基础入门教程，可公开访问、无需付费、含完整英文字幕。
+- **复用 Wisp 备课导入管线（`core/ingest.py`）**：
+  - 实测传入带跟踪参数的链接 `https://youtu.be/Tsv8UGqDibc?si=...`：自动剥离跟踪参数还原为 `https://youtu.be/Tsv8UGqDibc`，命中 `yt_Tsv8UGqDibc` 缓存机制，精准仅拉取 `en/en-orig` 字幕（规避 YouTube 全语种 429 限流），产出 `834` 行时间戳字幕、`28` 张关键帧与 `27` 帧本地参数面板 OCR，`WARNINGS=[]`。
+- **教程内容分段与验收覆盖记录**：
+  - `00:00–08:45`：界面五大面板认知与视口相机导航（`G` / `Space` / 数字键 `1–5` 等纯视口教学，无节点状态变更 — 本次未做场景核验）。
+  - **`08:46–14:11`（本次真机连续闭环验收覆盖段）**：在 OBJ 层建 `Sphere` 进入 Geometry (SOP) → Tab 建 `Color` 并改色 → 连线 `sphere → color` → 切换蓝灯（Display Flag）→ Tab 建 `Transform` (`xform`) 并减小 `Scale Y` 压扁成飞碟 → 程序化回改上游 `sphere` 的 `Columns` 与 `color` 颜色并保持下游蓝灯不变。
+  - `14:12–16:42`：回到 OBJ 层再建 `Box` 对象 + `Transform` 与 `Ghost Other Objects` 双对象对照（原理与首段同构，未重复跑整段点击）。
+  - `16:43–17:18`：总结与下集预告。
+
+#### 2. 只读 MCP 接口与 Houdini 22.0.368 空白场景真机实测 `[实测]`
+- **标准只读 MCP 链路贯通**：`HoudiniMcpClient` ↔ `bridges/houdini/mcp_server.py`（纯标准库 stdio JSON-RPC 2.0）↔ `bridges/houdini/hou_readonly_bridge.py`（`127.0.0.1` 白名单只读桥）↔ Houdini FX `22.0.368` GUI 主线程（`hdefereval` / `PySide6 QTimer` 调度）。
+  - `houdini_health` 返回 `{"ok": true, "software": "houdini", "version": "22.0.368", "ui_available": true, "read_only": true}`。
+  - `tools/list` 严格仅暴露 3 个只读工具：`houdini_health`、`houdini_get_step_snapshot`、`houdini_get_parm_folder_state`（全带 `readOnlyHint=true, destructiveHint=false` 注解，拒绝未知工具与任意写入/代码执行，对磁盘绝对路径、超长 VEX 文本和常见密钥前缀自动脱敏）。
+- **连续步骤 + 5 类验收场景真机实测（基于上述教程节点，非硬编码 Box 示例）**：
+  1. **正确操作 (`matched`)**：Step 1（进入 `sphere` SOP）、Step 2（`sphere → color` 连线 + `color` 蓝灯）、Step 4（程序化回改上游 `sphere.cols=3` + `color` 粉色、下游 `xform` 蓝灯保持）全部实测判定 `matched`。
+  2. **断连 (`disconnected`)**：Step 2 仅建 `color` 未连线时，实测判定 `disconnected`，同时指出 `color 输入口 0 未连线` 与 `蓝灯仍在 sphere`。
+  3. **遗漏关键参数 (`missing_param`)**：Step 3 连好 `color → xform` 并切蓝灯，但未改 `Scale Y`（仍为默认 `1.0`）时，实测判定 `missing_param`。
+  4. **合理数值偏差 (`reasonable_deviation`，绝不判错)**：Step 3 将 `Scale Y` 设为 `0.55`（满足压扁必要条件 `< 0.95`，但偏离参考值 `0.25`）时，实测判定 `reasonable_deviation`（提示“必要条件已通过，属合理自由调节，不算错”并解释视觉影响）。
+  5. **错接端口 (`wrong_connection`)**：双输入 `copytopoints` 故意将 `sphere` 错接到输入口 `1` 而留空输入口 `0` 时，实测精确捕获 `wrong_connection`（“当前接到了输入口 1，预期应接到输入口 0”）并同时捕获 Houdini 原生节点报错 `Not enough sources specified.`。
+  6. **无模型离线降级**：本机模型网关未启动时，以上全部检查均在短超时后无缝降级为 `source=local_fallback`，完整保留中文本地原理解释与调整建议，零卡顿。
+
+#### 3. 折叠抽屉逐级高亮接力、焦点零干扰与缺陷回归 `[实测]`
+- **教程真实节点 `Transform` (`xform1`) 的 `Pivot Transform → Pivot Translate` 折叠抽屉实测**：
+  - **折叠态**：MCP 实测 `folders=[{"name": "Pivot Transform", "type": "Collapsible", "expanded": false}]`、`parm_pane_rect=[1754, 197, 2570, 811]`；`locate_progressive_target()` 精准命中外层标题 `Pivot Transform`（`score=1.0`, `relay_stage='expand_parent'`），亮 Wisp 呼吸框后 **`fg_same=True`**（不抢焦点）。
+  - **点击穿透展开后**：MCP 实测 `all_folders_expanded` 实时从 `false` 变为 `true`；再次调用 `locate_progressive_target()` 自动接力精准框选内层 **`Pivot Translate`**（`score=1.0`, `relay_stage='target'`），亮呼吸框与全屏聚光灯均 **`fg_same=True`**。
+  - **前台守卫真机验证**：`is_target_window_foreground(houdini_profile)` 在 Houdini 处于前台时返回 `True`；退出阶段通过 `stop_readonly_bridge()` + `hou.hipFile.clear(suppress_save_prompt=True)` + `hou.exit(0)` 优雅关闭，未使用强杀。
+- **自动化单元与回归测试**：
+  - `python -m unittest discover -s tests -v`：**40/40 全部通过（6.79s, 0 failures）**，覆盖：
+    - `tests/test_houdini_mcp.py`（11 项：MCP stdio 协议、工具白名单、HTTP 只读拦截、脱敏规则、离线降级、`hython` 空白场景端到端）
+    - `tests/test_step_checker.py`（16 项：7 大判定场景、旧版 `guide.json` 向后兼容、最小差异防泄漏、AI 离线降级、YouTube 清洗与防 429）
+    - `tests/test_overlay_locator.py`（13 项：001 `'效果 > ...'` 不误框 `'效果控件'`、002 `'Detect Collisions'` 不误框 `'et'`、折叠态逐级接力、非目标窗口快捷键守卫、按下快捷键不自动跳步、HUD 助教反馈区渲染）。
+
+---
+
+### 三、未验证项与当前卡点
+
+1. **本地模型网关当前未启动（阻塞全自动视觉备课与 AI 润色实测）** `[卡点 / 未验证]`：
+   - 本次检查时本机模型网关返回连接拒绝（未运行），因此：
+     - `core/planner.py` 调用视觉大模型对《Houdini Isn't Scary - Part 1》自动生成含 `goal`/`ui_path`/`expected_state`/`principle` 的完整笔记未在本轮真机跑通（`core/ingest.py` 视频/字幕/抽帧/面板 OCR 已真机跑通）；
+     - `core/tutor_advisor.py` 的联网 AI 助教润色分支未实测（离线降级分支已 100% 实测通过）。
+   - **需要用户配合**：启动本地模型网关后，即可在工作台一键导入 `https://youtu.be/Tsv8UGqDibc` 并体验完整的“自动备课 → 逐级高亮 → AI 差异原理解释”。
+2. **教程其余时间段未做全篇逐秒点击** `[未验证]`：
+   - `00:00–08:45` 属纯视口相机与界面导览（无节点图变更，主要依赖 `hint`/`hotkey`）；`14:12–16:42` 为多对象 `Box + Transform` 与 `Ghost Other Objects`（节点与参数模式与已验收段同构）。
+3. **HUD「检查这一步」真人鼠标交互与窗口缩放边界** `[未验证]`：
+   - 已完成单元测试与无抢焦点高亮层真机验证，尚未由真人在日常跟练中连续操作多步检验 HUD 反馈文案长度与排版手感。
+
+---
+
+### 四、本轮提交与新增/改动模块清单
+
+- **源码与测试提交号**：`51ed100526542b9e3577a83d9aa6e1ae8cca5a02`（`51ed100`）
+- **新增模块**：
+  - `bridges/houdini/hou_readonly_bridge.py`、`mcp_server.py`、`mcp_client.py`（Houdini 本地只读桥 + 标准 JSON-RPC 2.0 只读 MCP Server/Client）
+  - `core/step_checker.py`、`core/tutor_advisor.py`（本地前后快照差异比较 + 按需 AI 助教解释与离线降级）
+  - `tests/test_houdini_mcp.py`、`tests/test_step_checker.py`、`tests/test_overlay_locator.py`（40 项单元与回归测试）
+- **增量扩展模块**（保持旧笔记与现有功能兼容）：
+  - `core/models.py`、`core/guide_store.py`、`core/ingest.py`、`core/planner.py`
+  - `overlay/locator.py`、`overlay/hotkeys.py`、`overlay/hud_card.py`、`overlay/runner.py`
+
+---
+
 ## 002 · 真机复核调查报告：三软件安装定位、真实界面可读性与只读接口实测
 
 > **协作与合规声明**：本次由主代理并行分派 **3 名只读子代理**分别完成 Blender、Houdini、After Effects 的本机安装定位、静态定义与无头接口探测；随后由主代理**严格串行**逐一在空白非敏感测试场景下完成前台 GUI、Windows UIA、本地 OCR 与悬浮层焦点实测（测完即关闭不保存、无残留进程）。全程未修改任何业务代码、插件目录、软件配置或注册表，未安装依赖，未触碰任何私人工程，未上传桌面截图或私人路径。
