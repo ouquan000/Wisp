@@ -33,6 +33,12 @@
     pollTimer: null,
     lightboxFrames: [],
     lightboxIndex: 0,
+    modelSettings: null,
+    availableModels: [],
+    houdini: null,
+    houdiniPollTimer: null,
+    houdiniPollCount: 0,
+    houdiniDetailExpanded: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -648,7 +654,7 @@
   async function startImportFlow() {
     const raw = $("source-input").value.trim();
     if (!raw) {
-      showError("请先粘贴 B 站链接、BV 号，或点击「本地文件」选择一个视频。");
+      showError("请先粘贴 B 站 / YouTube 链接、BV 号，或点击「本地文件」选择一个视频。");
       $("source-input").focus();
       return;
     }
@@ -706,21 +712,492 @@
     }, 600);
   }
 
+  function normalizeBaseUrl(url) {
+    return String(url || "").trim().replace(/\/+$/, "");
+  }
+
+  function storageBadgeMeta(hasKey, storageMode) {
+    const mode = String(storageMode || "none").toLowerCase();
+    if (!hasKey || mode === "none") {
+      return { text: "尚未保存凭据", cls: "none" };
+    }
+    if (
+      mode === "session_only" ||
+      mode === "memory" ||
+      mode === "session" ||
+      mode === "ephemeral"
+    ) {
+      return { text: "仅当前会话内存保存", cls: "memory" };
+    }
+    return { text: "系统凭据库安全保存", cls: "secure" };
+  }
+
+  function renderStorageBadge(hasKey, storageMode) {
+    const badge = $("ms-storage-badge");
+    const meta = storageBadgeMeta(hasKey, storageMode);
+    badge.className = `storage-badge ${meta.cls}`;
+    badge.textContent = meta.text;
+  }
+
+  function renderGatewayStatus(health) {
+    const el = $("gateway-status");
+    const txt = el.querySelector(".status-text");
+    const status = String(health.gateway_status || (health.magpie_online ? "ready" : "offline"));
+    const count = Number(health.model_count || 0);
+    const baseUrl = health.base_url || "";
+    const msg = health.gateway_message || "";
+
+    if (status === "ready") {
+      el.className = "status-pill status-pill-btn online";
+      txt.textContent = `已就绪（${count} 模型）`;
+    } else if (status === "auth_required") {
+      el.className = "status-pill status-pill-btn auth-required";
+      txt.textContent = "需授权（点此填 Key）";
+    } else {
+      el.className = "status-pill status-pill-btn offline";
+      txt.textContent = status === "error" ? "连接异常（点此设置）" : "服务离线";
+    }
+    el.title = [baseUrl ? `地址：${baseUrl}` : "", msg || "点击打开模型连接设置"]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  function renderHoudiniCard(info) {
+    const data = info || { status: "idle", message: "未启动" };
+    state.houdini = data;
+
+    const card = $("houdini-card");
+    const dot = $("houdini-status-dot");
+    const txt = $("houdini-status-text");
+    const btn = $("btn-houdini-playground");
+    const btnLabel = btn.querySelector("span");
+    const box = $("houdini-unbridged-box");
+    const unbridgedMsg = $("houdini-unbridged-msg");
+    const snippetWrap = $("houdini-snippet-wrap");
+    const snippetEl = $("houdini-shell-snippet");
+
+    const status = String(data.status || "idle");
+    card.className = `sidebar-block houdini-card state-${status}`;
+    dot.className = `houdini-dot ${status}`;
+
+    if (status === "connected") {
+      const rawVer = String(data.bridge_version || "").trim();
+      const verSuffix = rawVer ? `（${rawVer.startsWith("v") ? rawVer : `v${rawVer}`}）` : "";
+      txt.textContent = `Houdini 只读桥已就绪${verSuffix}`;
+      btn.disabled = false;
+      btnLabel.textContent = "只读桥已就绪";
+      state.houdiniDetailExpanded = false;
+      box.classList.add("hidden");
+    } else if (status === "starting") {
+      txt.textContent = data.message || "正在启动并连接只读桥...";
+      btn.disabled = true;
+      btnLabel.textContent = "正在启动练习场...";
+      box.classList.add("hidden");
+    } else if (status === "existing_unbridged") {
+      txt.textContent = "检测到已有 Houdini 窗口（未接桥）";
+      btn.disabled = false;
+      btnLabel.textContent = state.houdiniDetailExpanded ? "收起接入说明" : "查看接入说明";
+      unbridgedMsg.textContent =
+        data.message ||
+        "为保护已有工程，Wisp 不会强行接管当前窗口。可关闭旧窗口后重开练习场，或在 Houdini Python Shell 中粘贴下方代码手动连接：";
+      const snippet = String(data.shell_snippet || "").trim();
+      if (snippet) {
+        snippetEl.textContent = snippet;
+        snippetWrap.classList.remove("hidden");
+      } else {
+        snippetEl.textContent = "";
+        snippetWrap.classList.add("hidden");
+      }
+      box.classList.toggle("hidden", !state.houdiniDetailExpanded);
+    } else if (status === "not_installed") {
+      txt.textContent = "未检测到本机 Houdini";
+      btn.disabled = true;
+      btnLabel.textContent = "未安装 Houdini";
+      state.houdiniDetailExpanded = false;
+      box.classList.add("hidden");
+    } else {
+      txt.textContent = data.message || "一键打开空白 Houdini 并挂只读桥";
+      btn.disabled = false;
+      btnLabel.textContent = "启动 Houdini 练习场";
+      state.houdiniDetailExpanded = false;
+      box.classList.add("hidden");
+    }
+  }
+
+  function stopHoudiniPolling() {
+    if (state.houdiniPollTimer) {
+      clearInterval(state.houdiniPollTimer);
+      state.houdiniPollTimer = null;
+    }
+    state.houdiniPollCount = 0;
+  }
+
+  function startHoudiniPolling() {
+    stopHoudiniPolling();
+    state.houdiniPollCount = 0;
+    state.houdiniPollTimer = setInterval(async () => {
+      state.houdiniPollCount += 1;
+      try {
+        const info = await window.wispApi.getHoudiniStatus();
+        renderHoudiniCard(info);
+        if (info.status !== "starting") {
+          stopHoudiniPolling();
+          if (info.status === "connected") {
+            showToast("Houdini 只读桥已就绪！");
+          } else if (info.status === "existing_unbridged") {
+            state.houdiniDetailExpanded = true;
+            renderHoudiniCard(info);
+          }
+          return;
+        }
+        if (state.houdiniPollCount >= 40) {
+          stopHoudiniPolling();
+          renderHoudiniCard({
+            ...info,
+            status: "idle",
+            message: "等待只读桥连接超时，如 Houdini 仍在加载可稍后刷新重试",
+          });
+          showToast("Houdini 启动耗时较长，可稍后再点检测或启动");
+        }
+      } catch {
+        if (state.houdiniPollCount >= 5) {
+          stopHoudiniPolling();
+        }
+      }
+    }, 2000);
+  }
+
+  async function refreshHoudiniStatus() {
+    try {
+      const info = await window.wispApi.getHoudiniStatus();
+      renderHoudiniCard(info);
+      if (info.status === "starting") {
+        startHoudiniPolling();
+      } else {
+        stopHoudiniPolling();
+      }
+    } catch {
+      renderHoudiniCard({ status: "idle", message: "暂无法检测 Houdini 状态" });
+    }
+  }
+
+  async function handleHoudiniLaunchClick() {
+    const current = state.houdini || { status: "idle" };
+    if (current.status === "starting") return;
+    if (current.status === "connected") {
+      showToast("Houdini 只读桥已就绪，无需重复启动");
+      return;
+    }
+    if (current.status === "existing_unbridged") {
+      state.houdiniDetailExpanded = !state.houdiniDetailExpanded;
+      renderHoudiniCard(current);
+      return;
+    }
+    if (current.status === "not_installed") {
+      showToast("未检测到本机 Houdini 安装");
+      return;
+    }
+
+    renderHoudiniCard({
+      ...current,
+      status: "starting",
+      message: "正在启动并连接只读桥...",
+    });
+
+    try {
+      const res = await window.wispApi.launchHoudiniPlayground();
+      if (res.status === "connected") {
+        stopHoudiniPolling();
+        await refreshHoudiniStatus();
+        showToast(res.message || "Houdini 只读桥已就绪");
+      } else if (res.status === "existing_unbridged") {
+        stopHoudiniPolling();
+        state.houdiniDetailExpanded = true;
+        await refreshHoudiniStatus();
+        showToast(res.message || "检测到已有 Houdini 窗口，已保留原工程");
+      } else if (res.status === "not_installed") {
+        stopHoudiniPolling();
+        await refreshHoudiniStatus();
+        showToast(res.message || "未检测到本机 Houdini");
+      } else if (res.launched || res.status === "starting") {
+        renderHoudiniCard({
+          ...(state.houdini || {}),
+          status: "starting",
+          message: res.message || "正在启动并连接只读桥...",
+        });
+        startHoudiniPolling();
+      } else {
+        stopHoudiniPolling();
+        await refreshHoudiniStatus();
+        showError(res.message || "启动 Houdini 练习场失败");
+      }
+    } catch (err) {
+      stopHoudiniPolling();
+      await refreshHoudiniStatus();
+      showError(err.message);
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below for restricted WebView contexts
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function populateModelPickers(models) {
+    const list = Array.isArray(models) ? models.filter(Boolean) : [];
+    state.availableModels = list;
+
+    const datalist = $("ms-models-datalist");
+    datalist.innerHTML = "";
+    list.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m;
+      datalist.appendChild(opt);
+    });
+
+    const pairs = [
+      ["ms-planner-model", "ms-planner-select"],
+      ["ms-reviewer-model", "ms-reviewer-select"],
+      ["ms-advisor-model", "ms-advisor-select"],
+    ];
+    pairs.forEach(([inputId, selectId]) => {
+      const inputEl = $(inputId);
+      const selEl = $(selectId);
+      selEl.innerHTML = "";
+      if (!list.length) {
+        selEl.classList.add("hidden");
+        return;
+      }
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = `从列表选择 (${list.length})`;
+      selEl.appendChild(placeholder);
+      list.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        selEl.appendChild(opt);
+      });
+      selEl.value = list.includes(inputEl.value.trim()) ? inputEl.value.trim() : "";
+      selEl.classList.remove("hidden");
+    });
+  }
+
+  function renderTestResult(result) {
+    const box = $("ms-test-result");
+    const badge = $("ms-test-badge");
+    const msg = $("ms-test-msg");
+    if (!result) {
+      box.classList.add("hidden");
+      return;
+    }
+    const status = String(result.status || (result.ok ? "ready" : "error"));
+    box.className = `test-result ${status}`;
+    box.classList.remove("hidden");
+
+    if (status === "ready") {
+      const count = Number(result.model_count || (result.models || []).length || 0);
+      badge.textContent = "已就绪";
+      msg.textContent = result.message || `连接成功，拉取到 ${count} 个可用模型`;
+    } else if (status === "auth_required") {
+      badge.textContent = result.http_status ? `需授权 (${result.http_status})` : "需授权";
+      msg.textContent = result.message || "该服务需要 API Key，请在上方填写后重试";
+    } else if (status === "offline") {
+      badge.textContent = "服务离线";
+      msg.textContent = result.message || "无法连接到该地址，请确认模型服务已启动";
+    } else {
+      badge.textContent = "连接失败";
+      msg.textContent = result.message || "连接测试未通过，请检查地址与网络";
+    }
+  }
+
+  function updateKeyHintForCurrentUrl() {
+    const saved = state.modelSettings || {};
+    const savedUrl = normalizeBaseUrl(saved.base_url);
+    const currentUrl = normalizeBaseUrl($("ms-base-url").value);
+    const hint = $("ms-key-hint");
+
+    if (savedUrl && currentUrl !== savedUrl) {
+      $("ms-api-key").value = "";
+      hint.textContent = "切换了服务地址，不会带出原地址凭据，如需授权请重新输入";
+      hint.classList.add("is-warning");
+      renderStorageBadge(false, "none");
+      renderTestResult(null);
+    } else {
+      hint.classList.remove("is-warning");
+      renderStorageBadge(Boolean(saved.has_key), saved.storage_mode || "none");
+      hint.textContent = saved.has_key
+        ? "当前地址已保存凭据；留空将保持不变，输入新值可覆盖。"
+        : "凭据与服务地址绑定，仅存于本机安全存储区。";
+    }
+  }
+
+  async function openModelSettingsModal() {
+    $("ms-api-key").value = "";
+    renderTestResult(null);
+    populateModelPickers([]);
+    $("model-settings-modal").classList.remove("hidden");
+
+    try {
+      const settings = await window.wispApi.getModelSettings();
+      state.modelSettings = settings;
+      $("ms-base-url").value = settings.base_url || "";
+      $("ms-planner-model").value = settings.planner_model || "";
+      $("ms-reviewer-model").value = settings.reviewer_model || "";
+      $("ms-advisor-model").value = settings.advisor_model || "";
+      $("ms-strict-lock").checked = settings.strict_channel_lock !== false;
+      $("ms-api-key").value = "";
+      updateKeyHintForCurrentUrl();
+    } catch (err) {
+      showError("加载模型设置失败：" + err.message);
+    }
+  }
+
+  function closeModelSettingsModal() {
+    $("ms-api-key").value = "";
+    $("model-settings-modal").classList.add("hidden");
+  }
+
+  async function handleTestModelConnection() {
+    const btn = $("btn-ms-test");
+    const baseUrl = $("ms-base-url").value.trim();
+    const apiKey = $("ms-api-key").value.trim();
+    const plannerModel = $("ms-planner-model").value.trim();
+    if (!baseUrl) {
+      renderTestResult({ status: "error", message: "请先输入模型服务地址（Base URL）" });
+      $("ms-base-url").focus();
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "正在测试连接...";
+    try {
+      const payload = { base_url: baseUrl };
+      if (apiKey) payload.api_key = apiKey;
+      if (plannerModel) payload.model = plannerModel;
+      const res = await window.wispApi.testModelConnection(payload);
+      renderTestResult(res);
+      if (Array.isArray(res.models) && res.models.length) {
+        populateModelPickers(res.models);
+      }
+    } catch (err) {
+      renderTestResult({ status: "error", message: err.message });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试连接并拉取模型";
+    }
+  }
+
+  async function handleClearModelKey() {
+    const baseUrl = $("ms-base-url").value.trim();
+    const btn = $("btn-ms-clear-key");
+    btn.disabled = true;
+    try {
+      const res = await window.wispApi.clearModelKey(baseUrl);
+      $("ms-api-key").value = "";
+      if (state.modelSettings && normalizeBaseUrl(state.modelSettings.base_url) === normalizeBaseUrl(baseUrl)) {
+        state.modelSettings = {
+          ...state.modelSettings,
+          ...(res && typeof res === "object" ? res : {}),
+          has_key: false,
+          storage_mode: "none",
+        };
+      }
+      renderStorageBadge(false, "none");
+      $("ms-key-hint").textContent = "已清除该服务地址的本地凭据。";
+      $("ms-key-hint").classList.remove("is-warning");
+      showToast("已清除当前地址凭据");
+      checkGateway();
+    } catch (err) {
+      showError("清除凭据失败：" + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleSaveModelSettings(e) {
+    e.preventDefault();
+    const baseUrl = $("ms-base-url").value.trim();
+    if (!baseUrl) {
+      renderTestResult({ status: "error", message: "请输入有效的 Base URL" });
+      $("ms-base-url").focus();
+      return;
+    }
+    const saveBtn = $("btn-ms-save");
+    saveBtn.disabled = true;
+    saveBtn.textContent = "保存中...";
+
+    const payload = {
+      base_url: baseUrl,
+      planner_model: $("ms-planner-model").value.trim(),
+      reviewer_model: $("ms-reviewer-model").value.trim(),
+      advisor_model: $("ms-advisor-model").value.trim(),
+      strict_channel_lock: $("ms-strict-lock").checked,
+    };
+    if (state.modelSettings && state.modelSettings.auto_profile_model) {
+      payload.auto_profile_model = state.modelSettings.auto_profile_model;
+    }
+    const rawKey = $("ms-api-key").value.trim();
+    if (rawKey) {
+      payload.api_key = rawKey;
+    }
+
+    try {
+      const saved = await window.wispApi.saveModelSettings(payload);
+      state.modelSettings = saved;
+      $("ms-api-key").value = "";
+      closeModelSettingsModal();
+      showToast("模型连接设置已保存");
+      await checkGateway();
+    } catch (err) {
+      renderTestResult({ status: "error", message: err.message });
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "保存设置";
+    }
+  }
+
   async function checkGateway() {
     const el = $("gateway-status");
     const txt = el.querySelector(".status-text");
     try {
       const h = await window.wispApi.getHealth();
-      if (h.magpie_online) {
-        el.className = "status-pill online";
-        txt.textContent = `大肥鱼在线 (${h.model_count} 模型)`;
+      renderGatewayStatus(h);
+      if (h.houdini) {
+        renderHoudiniCard(h.houdini);
+        if (h.houdini.status === "starting") {
+          startHoudiniPolling();
+        } else {
+          stopHoudiniPolling();
+        }
       } else {
-        el.className = "status-pill offline";
-        txt.textContent = "magpie 网关未启动";
+        await refreshHoudiniStatus();
       }
     } catch {
-      el.className = "status-pill offline";
+      el.className = "status-pill status-pill-btn offline";
       txt.textContent = "本地服务连接异常";
+      await refreshHoudiniStatus();
     }
   }
 
@@ -803,6 +1280,48 @@
       }
     });
 
+    $("gateway-status").addEventListener("click", openModelSettingsModal);
+    $("btn-ms-close").addEventListener("click", closeModelSettingsModal);
+    $("btn-ms-cancel").addEventListener("click", closeModelSettingsModal);
+    $("model-settings-modal").addEventListener("click", (e) => {
+      if (e.target === $("model-settings-modal")) {
+        closeModelSettingsModal();
+      }
+    });
+    $("ms-base-url").addEventListener("input", updateKeyHintForCurrentUrl);
+    $("btn-ms-test").addEventListener("click", handleTestModelConnection);
+    $("btn-ms-clear-key").addEventListener("click", handleClearModelKey);
+    $("ms-form").addEventListener("submit", handleSaveModelSettings);
+
+    [
+      ["ms-planner-model", "ms-planner-select"],
+      ["ms-reviewer-model", "ms-reviewer-select"],
+      ["ms-advisor-model", "ms-advisor-select"],
+    ].forEach(([inputId, selectId]) => {
+      $(selectId).addEventListener("change", (e) => {
+        if (e.target.value) {
+          $(inputId).value = e.target.value;
+        }
+      });
+    });
+
+    $("btn-houdini-playground").addEventListener("click", handleHoudiniLaunchClick);
+    $("houdini-status-text").addEventListener("click", () => {
+      if (state.houdini && state.houdini.status === "existing_unbridged") {
+        state.houdiniDetailExpanded = !state.houdiniDetailExpanded;
+        renderHoudiniCard(state.houdini);
+      }
+    });
+    $("btn-copy-houdini-snippet").addEventListener("click", async () => {
+      const snippet = ($("houdini-shell-snippet").textContent || "").trim();
+      const ok = await copyTextToClipboard(snippet);
+      if (ok) {
+        showToast("已复制手动连接代码，请粘贴到 Houdini Python Shell 执行");
+      } else {
+        showError("自动复制失败，请手动选中代码框内的内容复制");
+      }
+    });
+
     $("lb-prev").addEventListener("click", () => openLightbox(state.lightboxIndex - 1));
     $("lb-next").addEventListener("click", () => openLightbox(state.lightboxIndex + 1));
     $("lb-close").addEventListener("click", closeLightbox);
@@ -813,6 +1332,10 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if (!$("model-settings-modal").classList.contains("hidden")) {
+        if (e.key === "Escape") closeModelSettingsModal();
+        return;
+      }
       if ($("lightbox").classList.contains("hidden")) return;
       if (e.key === "Escape") closeLightbox();
       if (e.key === "ArrowLeft") openLightbox(state.lightboxIndex - 1);

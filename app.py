@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 import os
+import re
 import socket
 from socketserver import ThreadingMixIn
 import subprocess
@@ -16,13 +18,11 @@ from typing import Any
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import bottle
-import httpx
 import webview
 
 from config import (
     DEFAULT_MODEL,
     GUIDES_DIR,
-    MAGPIE_API_KEY,
     MAGPIE_BASE_URL,
     PREFERRED_BROWSER,
     UI_DIR,
@@ -43,6 +43,87 @@ from core.reviewer import review_and_enrich_guide
 
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+
+_SENSITIVE_KEY_NAMES = frozenset(
+    {"api_key", "apikey", "secret", "secret_key", "access_token", "authorization"}
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
+_SK_TOKEN_RE = re.compile(r"(?i)(?:\bsk-[A-Za-z0-9._-]{6,}|\bwb2api-[A-Za-z0-9._-]{4,})")
+
+
+def _get_model_settings_module():
+    return importlib.import_module("core.model_settings")
+
+
+def _get_houdini_playground_module():
+    return importlib.import_module("bridges.houdini.playground")
+
+
+def _read_json_payload() -> dict[str, Any]:
+    try:
+        data = bottle.request.json
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _sanitize_text(text: Any, *secrets: str | None) -> str:
+    msg = str(text or "")
+    for secret in secrets:
+        s = (secret or "").strip()
+        if s and s in msg:
+            msg = msg.replace(s, "[REDACTED]")
+    msg = _BEARER_RE.sub("Bearer [REDACTED]", msg)
+    msg = _SK_TOKEN_RE.sub("[REDACTED]", msg)
+    return msg
+
+
+def _sanitize_response(obj: Any, *secrets: str | None) -> Any:
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if str(k).lower() in _SENSITIVE_KEY_NAMES:
+                continue
+            cleaned[k] = _sanitize_response(v, *secrets)
+        return cleaned
+    if isinstance(obj, list):
+        return [_sanitize_response(item, *secrets) for item in obj]
+    if isinstance(obj, str):
+        return _sanitize_text(obj, *secrets)
+    return obj
+
+
+def _safe_houdini_status() -> dict[str, Any]:
+    try:
+        mod = _get_houdini_playground_module()
+        data = mod.get_houdini_playground_status()
+        if isinstance(data, dict):
+            return _sanitize_response(data)
+    except Exception as exc:
+        return {
+            "status": "idle",
+            "bridge_connected": False,
+            "bridge_version": None,
+            "houdini_found": False,
+            "existing_processes": 0,
+            "managed_pid": None,
+            "port": None,
+            "can_launch": False,
+            "message": f"无法获取 Houdini 练习场状态：{_sanitize_text(exc)}",
+            "shell_snippet": "",
+        }
+    return {
+        "status": "idle",
+        "bridge_connected": False,
+        "bridge_version": None,
+        "houdini_found": False,
+        "existing_processes": [],
+        "managed_pid": None,
+        "port": None,
+        "can_launch": False,
+        "message": "尚未检测 Houdini 状态",
+        "shell_snippet": "",
+    }
 
 
 def _find_free_port() -> int:
@@ -143,26 +224,140 @@ def build_http_app() -> bottle.Bottle:
 
     @app.get("/api/health")
     def api_health():
-        magpie_online = False
-        model_count = 0
+        pub: dict[str, Any] = {}
+        conn: dict[str, Any] = {}
         try:
-            with httpx.Client(trust_env=False, timeout=2.5) as client:
-                r = client.get(
-                    f"{MAGPIE_BASE_URL}/models",
-                    headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
-                )
-            if r.status_code == 200:
-                data = r.json()
-                model_count = len(data.get("data") or [])
-                magpie_online = True
+            ms = _get_model_settings_module()
+            pub = ms.get_public_settings() or {}
+            conn = ms.test_connection(timeout=2.5) or {}
+        except Exception as exc:
+            conn = {
+                "ok": False,
+                "status": "error",
+                "model_count": 0,
+                "message": _sanitize_text(exc),
+            }
+
+        gateway_status = str(conn.get("status") or "offline")
+        magpie_online = gateway_status == "ready"
+        model_count = int(conn.get("model_count") or 0)
+        base_url = str(pub.get("base_url") or conn.get("base_url") or MAGPIE_BASE_URL)
+        has_key = bool(pub.get("has_key", conn.get("has_key", False)))
+        storage_mode = str(pub.get("storage_mode") or conn.get("storage_mode") or "none")
+        strict_channel_lock = bool(pub.get("strict_channel_lock", True))
+        default_model = str(pub.get("planner_model") or DEFAULT_MODEL)
+        houdini_status = _safe_houdini_status()
+
+        return _sanitize_response(
+            {
+                "ok": True,
+                "magpie_online": magpie_online,
+                "model_count": model_count,
+                "default_model": default_model,
+                "gateway_status": gateway_status,
+                "gateway_message": str(conn.get("message") or ""),
+                "base_url": base_url,
+                "has_key": has_key,
+                "storage_mode": storage_mode,
+                "strict_channel_lock": strict_channel_lock,
+                "houdini": houdini_status,
+            }
+        )
+
+    @app.get("/api/model-settings")
+    def api_get_model_settings():
+        try:
+            ms = _get_model_settings_module()
+            return _sanitize_response(ms.get_public_settings() or {})
+        except Exception as exc:
+            bottle.response.status = 400
+            return {"error": _sanitize_text(exc)}
+
+    @app.post("/api/model-settings")
+    def api_save_model_settings():
+        payload = _read_json_payload()
+        raw_key = payload.get("api_key") if isinstance(payload.get("api_key"), str) else None
+        try:
+            ms = _get_model_settings_module()
+            saved = ms.save_settings(payload)
+            return _sanitize_response(saved or {}, raw_key)
+        except Exception as exc:
+            bottle.response.status = 400
+            return {"error": _sanitize_text(exc, raw_key)}
+
+    @app.post("/api/model-settings/clear-key")
+    def api_clear_model_key():
+        payload = _read_json_payload()
+        base_url = payload.get("base_url")
+        if base_url is not None:
+            base_url = str(base_url).strip() or None
+        try:
+            ms = _get_model_settings_module()
+            result = ms.clear_api_key(base_url)
+            return _sanitize_response(result or {})
+        except Exception as exc:
+            bottle.response.status = 400
+            return {"error": _sanitize_text(exc)}
+
+    @app.post("/api/model-settings/test")
+    def api_test_model_connection():
+        payload = _read_json_payload()
+        base_url = payload.get("base_url")
+        api_key = payload.get("api_key") if isinstance(payload.get("api_key"), str) else None
+        model = payload.get("model")
+        try:
+            timeout = float(payload.get("timeout", 4.0) or 4.0)
         except Exception:
-            pass
-        return {
-            "ok": True,
-            "magpie_online": magpie_online,
-            "model_count": model_count,
-            "default_model": DEFAULT_MODEL,
-        }
+            timeout = 4.0
+        try:
+            ms = _get_model_settings_module()
+            result = ms.test_connection(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                timeout=timeout,
+            )
+            return _sanitize_response(result or {}, api_key)
+        except Exception as exc:
+            return _sanitize_response(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "http_status": None,
+                    "models": [],
+                    "model_count": 0,
+                    "base_url": str(base_url or ""),
+                    "has_key": False,
+                    "storage_mode": "none",
+                    "message": _sanitize_text(exc, api_key),
+                },
+                api_key,
+            )
+
+    @app.get("/api/houdini/status")
+    def api_houdini_status():
+        return _safe_houdini_status()
+
+    @app.post("/api/houdini/launch-playground")
+    def api_launch_houdini_playground():
+        try:
+            pg = _get_houdini_playground_module()
+            result = pg.launch_houdini_playground()
+            if isinstance(result, dict):
+                return _sanitize_response(result)
+            return {
+                "ok": False,
+                "launched": False,
+                "status": "error",
+                "message": "练习场启动接口返回格式异常",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "launched": False,
+                "status": "error",
+                "message": f"启动 Houdini 练习场失败：{_sanitize_text(exc)}",
+            }
 
     @app.get("/api/profiles")
     def api_profiles():
@@ -261,7 +456,7 @@ def build_http_app() -> bottle.Bottle:
         source = str(payload.get("source", "")).strip()
         if not source:
             bottle.response.status = 400
-            return {"error": "请输入 B 站链接、BV 号或本地视频路径。"}
+            return {"error": "请输入 B 站 / YouTube 链接、BV 号或本地视频路径。"}
         profile_id = str(payload.get("profile_id", "auto")).strip() or "auto"
         use_cookies = bool(payload.get("use_cookies", True))
 

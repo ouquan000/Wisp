@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-import config
+from core.model_settings import build_auth_headers, get_runtime_settings
 from core.models import GuideStep
 from core.step_checker import StepCheckResult
 
@@ -131,9 +131,10 @@ def explain_check_result(
     if not use_ai or check_result.status == "inconclusive":
         return fallback
 
-    target_model = (model or getattr(config, "DEFAULT_MODEL", "")).strip()
-    base_url = str(getattr(config, "MAGPIE_BASE_URL", "") or "").strip().rstrip("/")
-    api_key = str(getattr(config, "MAGPIE_API_KEY", "magpie-local") or "magpie-local")
+    runtime = get_runtime_settings()
+    target_model = (model or runtime.advisor_model).strip()
+    base_url = runtime.base_url.rstrip("/")
+    api_key = runtime.api_key
     if not target_model or not base_url:
         return fallback
 
@@ -153,7 +154,7 @@ def explain_check_result(
         with httpx.Client(trust_env=False, timeout=timeout) as client:
             resp = client.post(
                 f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers=build_auth_headers(api_key),
                 json=payload,
             )
         if resp.status_code != 200:

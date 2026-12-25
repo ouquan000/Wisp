@@ -22,15 +22,13 @@ import httpx
 
 from config import (
     FRAME_JPEG_QUALITY,
-    MAGPIE_API_KEY,
-    MAGPIE_BASE_URL,
     REVIEWER_FALLBACK_MODEL,
-    REVIEWER_MODEL,
     WORK_DIR,
 )
 from core.frame_ocr import extract_panel_text
 from core.guide_store import guide_dir, save_guide
 from core.ingest import ExtractedFrame, _ffmpeg_exe, _find_cached_video
+from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
 from core.models import Guide, GuideStep, StepParam, format_timestamp
 from core.planner import (
     _build_contact_sheets,
@@ -161,7 +159,14 @@ def _call_reviewer_model(
     model: str,
     system_prompt: str,
     user_content: list[dict[str, Any]],
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
+    runtime = get_runtime_settings() if (base_url is None or api_key is None) else None
+    eff_base_url = (base_url if base_url is not None else runtime.base_url).rstrip("/")
+    eff_api_key = api_key if api_key is not None else runtime.api_key
+
     payload = {
         "model": model,
         "messages": [
@@ -171,14 +176,23 @@ def _call_reviewer_model(
         "temperature": 0.1,
     }
     timeout = httpx.Timeout(95.0, connect=10.0)
-    with httpx.Client(trust_env=False, timeout=timeout) as client:
-        resp = client.post(
-            f"{MAGPIE_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
-            json=payload,
+    try:
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
+            resp = client.post(
+                f"{eff_base_url}/chat/completions",
+                headers=build_auth_headers(eff_api_key),
+                json=payload,
+            )
+    except Exception as exc:
+        raise RuntimeError(f"质检模型请求失败：{redact_secret(str(exc), eff_api_key)}") from exc
+
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            f"质检模型鉴权失败（HTTP {resp.status_code}），请前往「模型连接设置」检查授权 API Key。"
         )
     if resp.status_code != 200:
-        raise RuntimeError(f"质检模型 HTTP {resp.status_code}：{resp.text[:240]}")
+        safe_body = redact_secret(resp.text[:240], eff_api_key)
+        raise RuntimeError(f"质检模型 HTTP {resp.status_code}：{safe_body}")
     content = resp.json()["choices"][0]["message"]["content"]
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("质检模型返回为空")
@@ -344,25 +358,39 @@ def review_and_enrich_guide(
             user_content.append({"type": "text", "text": f"补拍参数面板 1:1 特写 {idx}（{desc}）"})
             user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
+    runtime = get_runtime_settings()
+    primary_reviewer = runtime.reviewer_model
+    if runtime.strict_channel_lock or REVIEWER_FALLBACK_MODEL == primary_reviewer:
+        candidate_reviewers: tuple[str, ...] = (primary_reviewer,)
+    else:
+        candidate_reviewers = (primary_reviewer, REVIEWER_FALLBACK_MODEL)
+
     parsed: dict[str, Any] | None = None
-    reviewer_used = REVIEWER_MODEL
+    reviewer_used = primary_reviewer
     last_err: Exception | None = None
 
-    for idx, model in enumerate((REVIEWER_MODEL, REVIEWER_FALLBACK_MODEL)):
+    for idx, model in enumerate(candidate_reviewers):
         try:
             short_m = model.split(":")[-1]
             report("reviewing", 92 + idx * 2, f"二号质检官（{short_m}）正在交叉核对字幕与补拍特写...")
-            parsed = _call_reviewer_model(model, sys_prompt, user_content)
+            parsed = _call_reviewer_model(
+                model,
+                sys_prompt,
+                user_content,
+                base_url=runtime.base_url,
+                api_key=runtime.api_key,
+            )
             reviewer_used = model
             break
         except Exception as exc:
             last_err = exc
 
     if parsed is None:
+        safe_err = redact_secret(str(last_err or ""), runtime.api_key)
         guide.audit = {
             "score": None,
             "reviewer_model": "",
-            "coverage_note": f"自动质检暂未联通（{last_err}），可稍后在工作台点击「一键复检」。",
+            "coverage_note": f"自动质检暂未联通（{safe_err}），可稍后在工作台点击「一键复检」。",
             "patched_count": 0,
             "added_count": 0,
             "removed_count": 0,

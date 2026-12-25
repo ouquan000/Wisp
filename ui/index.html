@@ -16,13 +16,34 @@
         </div>
         <div class="brand-text">
           <span class="brand-name">Wisp</span>
-          <span class="brand-ver">v0.2.0</span>
+          <span class="brand-ver">v0.3.0</span>
         </div>
       </div>
 
       <section class="sidebar-block" aria-label="目标软件卡带">
         <div class="block-label">软件卡带</div>
         <div id="profile-pills" class="profile-pills"></div>
+      </section>
+
+      <section id="houdini-card" class="sidebar-block houdini-card" aria-label="Houdini 练习场">
+        <div class="block-header">
+          <span class="block-label">Houdini 练习场</span>
+          <span id="houdini-status-dot" class="houdini-dot idle" aria-hidden="true"></span>
+        </div>
+        <div id="houdini-status-text" class="houdini-status-text">正在检测本机 Houdini...</div>
+        <button id="btn-houdini-playground" class="houdini-launch-btn" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="6 3 20 12 6 21 6 3"/>
+          </svg>
+          <span>启动 Houdini 练习场</span>
+        </button>
+        <div id="houdini-unbridged-box" class="houdini-unbridged-box hidden">
+          <p id="houdini-unbridged-msg" class="houdini-unbridged-msg"></p>
+          <div id="houdini-snippet-wrap" class="houdini-snippet-wrap hidden">
+            <code id="houdini-shell-snippet" class="houdini-shell-snippet"></code>
+            <button id="btn-copy-houdini-snippet" class="ghost-btn sm" type="button">复制连接代码</button>
+          </div>
+        </div>
       </section>
 
       <section class="sidebar-block bookshelf-block" aria-label="我的攻略书架">
@@ -34,10 +55,14 @@
       </section>
 
       <footer class="sidebar-footer">
-        <div id="gateway-status" class="status-pill" title="本地 magpie 模型网关状态">
+        <button id="gateway-status" class="status-pill status-pill-btn" type="button" title="点击打开模型连接设置">
           <span class="status-dot"></span>
           <span class="status-text">检查模型网关...</span>
-        </div>
+          <svg class="status-gear" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/>
+          </svg>
+        </button>
         <button id="btn-open-root" class="icon-btn" title="打开本地 guides 文件夹" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
@@ -58,7 +83,7 @@
             <input
               id="source-input"
               type="text"
-              placeholder="粘贴 B 站视频链接、BV 号，或拖入/选择本地教程视频..."
+              placeholder="粘贴 B 站 / YouTube 链接、BV 号，或拖入/选择本地教程视频..."
               autocomplete="off"
               spellcheck="false"
             />
@@ -111,9 +136,9 @@
       <section id="content-scroll" class="content-scroll">
         <div id="empty-state" class="empty-state">
           <div class="empty-orb" aria-hidden="true"></div>
-          <h1>把 B 站教程拆成能核对的图文笔记</h1>
+          <h1>把 B 站 / YouTube 教程拆成能核对的图文笔记</h1>
           <p class="empty-lead">
-            在上方贴一条 1~5 分钟的 AE / Blender / Houdini 教学链接。Wisp 会在本机抓字幕、抽高清关键帧，交给大肥鱼写出一份每步带原图与时间戳的透明笔记。
+            在上方贴一条 1~5 分钟的 AE / Blender / Houdini 教学链接（支持 B 站、YouTube 或本地视频）。Wisp 会在本机抓字幕、抽高清关键帧，交给视觉模型写出一份每步带原图与时间戳的透明笔记。
           </p>
           <div class="flow-strip">
             <div class="flow-item">
@@ -182,6 +207,106 @@
         </article>
       </section>
     </main>
+  </div>
+
+  <!-- 模型连接设置模态框 -->
+  <div id="model-settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ms-modal-title">
+    <div class="modal-card">
+      <header class="modal-header">
+        <div>
+          <h2 id="ms-modal-title" class="modal-title">模型连接设置</h2>
+          <p class="modal-subtitle">支持本地网关或独立 OpenAI 兼容服务；API Key 绝不以明文写入本地配置文件。</p>
+        </div>
+        <button id="btn-ms-close" class="icon-btn sm" type="button" aria-label="关闭模型连接设置">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </header>
+
+      <form id="ms-form" class="modal-body" autocomplete="off">
+        <div class="field">
+          <label for="ms-base-url">模型服务地址（Base URL）</label>
+          <input
+            id="ms-base-url"
+            name="base_url"
+            type="text"
+            placeholder="例如 http://127.0.0.1:3425/v1 或本地独立 WB 地址 http://127.0.0.1:8789/v1"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <span class="field-tip">示例：本地 magpie（<code>http://127.0.0.1:3425/v1</code>）或本地独立 WB 网关（<code>http://127.0.0.1:8789/v1</code>）</span>
+        </div>
+
+        <div class="field">
+          <div class="field-label-row">
+            <label for="ms-api-key">API Key（访问凭据）</label>
+            <span id="ms-storage-badge" class="storage-badge none">尚未保存凭据</span>
+          </div>
+          <div class="key-input-row">
+            <input
+              id="ms-api-key"
+              name="api_key"
+              type="password"
+              autocomplete="new-password"
+              spellcheck="false"
+              placeholder="如需授权请粘贴 API Key（留空则保持当前已存凭据）"
+            />
+            <button id="btn-ms-clear-key" class="ghost-btn" type="button">清除当前地址凭据</button>
+          </div>
+          <span id="ms-key-hint" class="field-tip">凭据与服务地址绑定，仅存于本机安全存储区。</span>
+        </div>
+
+        <div class="test-conn-bar">
+          <button id="btn-ms-test" class="ghost-btn" type="button">测试连接并拉取模型</button>
+          <div id="ms-test-result" class="test-result hidden" role="status" aria-live="polite">
+            <span id="ms-test-badge" class="test-badge"></span>
+            <span id="ms-test-msg" class="test-msg"></span>
+          </div>
+        </div>
+
+        <datalist id="ms-models-datalist"></datalist>
+
+        <div class="ms-models-section">
+          <div class="section-mini-title">模型分工（可先点「测试连接」从下拉选择，也可直接手动输入）</div>
+
+          <div class="field">
+            <label for="ms-planner-model">主备课模型</label>
+            <div class="model-combo">
+              <input id="ms-planner-model" name="planner_model" type="text" list="ms-models-datalist" autocomplete="off" spellcheck="false" placeholder="例如 wb-panel/cn:deepseek-v4.1-flash" />
+              <select id="ms-planner-select" class="model-picker hidden" aria-label="从可用列表选择主备课模型"></select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="ms-reviewer-model">审稿模型</label>
+            <div class="model-combo">
+              <input id="ms-reviewer-model" name="reviewer_model" type="text" list="ms-models-datalist" autocomplete="off" spellcheck="false" placeholder="例如 wb-panel/cn:kimi-k3.1-pro" />
+              <select id="ms-reviewer-select" class="model-picker hidden" aria-label="从可用列表选择审稿模型"></select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="ms-advisor-model">助教模型</label>
+            <div class="model-combo">
+              <input id="ms-advisor-model" name="advisor_model" type="text" list="ms-models-datalist" autocomplete="off" spellcheck="false" placeholder="例如 wb-panel/cn:glm-5.3-flash" />
+              <select id="ms-advisor-select" class="model-picker hidden" aria-label="从可用列表选择助教模型"></select>
+            </div>
+          </div>
+        </div>
+
+        <label class="lock-toggle">
+          <input id="ms-strict-lock" type="checkbox" checked />
+          <span>严格锁定当前渠道（禁止自动跨渠道回退，防止额外付费）</span>
+        </label>
+
+        <footer class="modal-footer">
+          <button id="btn-ms-cancel" class="ghost-btn" type="button">取消</button>
+          <button id="btn-ms-save" class="primary-btn modal-save-btn" type="submit">保存设置</button>
+        </footer>
+      </form>
+    </div>
   </div>
 
   <!-- 原视频截图放大灯箱 -->

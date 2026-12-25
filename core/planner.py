@@ -26,10 +26,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from config import (
     CONTACT_SHEET_TILE_SIZE,
-    DEFAULT_MODEL,
     FALLBACK_VISION_MODEL,
-    MAGPIE_API_KEY,
-    MAGPIE_BASE_URL,
     PANEL_CROP_TILE_SIZE,
     PLANNER_CHUNK_FRAMES,
     PLANNER_CHUNK_OVERLAP,
@@ -38,6 +35,7 @@ from config import (
 from core.frame_ocr import get_ocr_regions
 from core.guide_store import save_guide
 from core.ingest import ExtractedFrame, IngestResult, ProgressCallback
+from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
 from core.models import Guide, GuideStep, format_timestamp
 from core.profiles import load_profile
 
@@ -269,7 +267,14 @@ def _call_vision_model(
     model: str,
     system_prompt: str,
     user_content: list[dict[str, Any]],
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
+    runtime = get_runtime_settings() if (base_url is None or api_key is None) else None
+    eff_base_url = (base_url if base_url is not None else runtime.base_url).rstrip("/")
+    eff_api_key = api_key if api_key is not None else runtime.api_key
+
     payload = {
         "model": model,
         "messages": [
@@ -279,15 +284,24 @@ def _call_vision_model(
         "temperature": 0.1,
     }
     timeout = httpx.Timeout(PLANNER_HTTP_TIMEOUT, connect=10.0)
-    # trust_env=False avoids system HTTP_PROXY hijacking local 127.0.0.1 magpie gateway
-    with httpx.Client(trust_env=False, timeout=timeout) as client:
-        resp = client.post(
-            f"{MAGPIE_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
-            json=payload,
+    # trust_env=False avoids system HTTP_PROXY hijacking local 127.0.0.1 gateway
+    try:
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
+            resp = client.post(
+                f"{eff_base_url}/chat/completions",
+                headers=build_auth_headers(eff_api_key),
+                json=payload,
+            )
+    except Exception as exc:
+        raise RuntimeError(f"模型接口请求失败：{redact_secret(str(exc), eff_api_key)}") from exc
+
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            f"模型服务鉴权失败（HTTP {resp.status_code}）：当前地址需要有效授权，请前往「模型连接设置」填写 API Key。"
         )
     if resp.status_code != 200:
-        raise RuntimeError(f"模型接口返回 HTTP {resp.status_code}：{resp.text[:300]}")
+        safe_body = redact_secret(resp.text[:300], eff_api_key)
+        raise RuntimeError(f"模型接口返回 HTTP {resp.status_code}：{safe_body}")
     data = resp.json()
     content = data["choices"][0]["message"]["content"]
     if not isinstance(content, str) or not content.strip():
@@ -504,11 +518,18 @@ def plan_guide(
             f"视频较长（{len(ingest.frames)} 帧），自动拆分为 {total_chunks} 段防超时并发备课...",
         )
 
+    runtime = get_runtime_settings()
+    primary_model = runtime.planner_model
+    if runtime.strict_channel_lock or FALLBACK_VISION_MODEL == primary_model:
+        candidate_models: tuple[str, ...] = (primary_model,)
+    else:
+        candidate_models = (primary_model, FALLBACK_VISION_MODEL)
+
     all_raw_steps: list[GuideStep] = []
     summaries: list[str] = []
     prereqs: list[str] = []
     model_warnings: list[str] = []
-    model_used = DEFAULT_MODEL
+    model_used = primary_model
     warn_lock = threading.Lock()
     done_chunks = [0]
 
@@ -542,21 +563,29 @@ def plan_guide(
         )
 
         last_err: Exception | None = None
-        for m_idx, model in enumerate((DEFAULT_MODEL, FALLBACK_VISION_MODEL)):
+        for m_idx, model in enumerate(candidate_models):
             try:
                 if total_chunks == 1:
                     label = "大肥鱼主模型" if m_idx == 0 else "备用视觉模型"
                     report("planning", 78 + m_idx * 8, f"等待{label}（{model.split(':')[-1]}）看图写攻略...")
-                parsed_obj = _call_vision_model(model, system_prompt, user_content)
+                parsed_obj = _call_vision_model(
+                    model,
+                    system_prompt,
+                    user_content,
+                    base_url=runtime.base_url,
+                    api_key=runtime.api_key,
+                )
                 return c_idx, parsed_obj, model
             except Exception as exc:
                 last_err = exc
-                if m_idx == 0:
-                    warn_msg = f"主力模型调用异常（{exc}），已自动切换备用视觉模型完成备课。"
+                if m_idx == 0 and len(candidate_models) > 1:
+                    safe_exc = redact_secret(str(exc), runtime.api_key)
+                    warn_msg = f"主力模型调用异常（{safe_exc}），已自动切换备用视觉模型完成备课。"
                     with warn_lock:
                         if warn_msg not in ingest.warnings:
                             ingest.warnings.append(warn_msg)
-        raise RuntimeError(f"第 {c_idx}/{total_chunks} 段视觉模型备课失败：{last_err}")
+        safe_last = redact_secret(str(last_err), runtime.api_key)
+        raise RuntimeError(f"第 {c_idx}/{total_chunks} 段视觉模型备课失败：{safe_last}")
 
     chunk_results: dict[int, tuple[dict[str, Any], str]] = {}
     if total_chunks == 1:

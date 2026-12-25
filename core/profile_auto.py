@@ -19,12 +19,7 @@ from typing import Any
 import httpx
 from PIL import Image
 
-from config import (
-    AUTO_PROFILE_MODEL,
-    DEFAULT_MODEL,
-    MAGPIE_API_KEY,
-    MAGPIE_BASE_URL,
-)
+from core.model_settings import build_auth_headers, get_runtime_settings
 from core.profiles import list_profiles, load_profile, sanitize_profile_id, save_profile
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -242,12 +237,21 @@ def detect_or_create_profile(
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
         )
 
-    for model in (AUTO_PROFILE_MODEL, DEFAULT_MODEL):
+    runtime = get_runtime_settings()
+    primary_model = runtime.auto_profile_model
+    if runtime.strict_channel_lock or runtime.planner_model == primary_model:
+        candidate_models: tuple[str, ...] = (primary_model,)
+    else:
+        candidate_models = (primary_model, runtime.planner_model)
+    headers = build_auth_headers(runtime.api_key)
+    base_url = runtime.base_url.rstrip("/")
+
+    for model in candidate_models:
         try:
             with httpx.Client(trust_env=False, timeout=35.0) as client:
                 r = client.post(
-                    f"{MAGPIE_BASE_URL}/chat/completions",
-                    headers={"Authorization": f"Bearer {MAGPIE_API_KEY}"},
+                    f"{base_url}/chat/completions",
+                    headers=headers,
                     json={
                         "model": model,
                         "messages": [

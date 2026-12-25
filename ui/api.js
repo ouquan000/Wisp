@@ -18,6 +18,28 @@
 
   window.wispApi = {
     getHealth: () => request("/api/health"),
+    getModelSettings: () => request("/api/model-settings"),
+    saveModelSettings: (payload) =>
+      request("/api/model-settings", {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      }),
+    clearModelKey: (baseUrl) =>
+      request("/api/model-settings/clear-key", {
+        method: "POST",
+        body: JSON.stringify(baseUrl ? { base_url: baseUrl } : {}),
+      }),
+    testModelConnection: (payload) =>
+      request("/api/model-settings/test", {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      }),
+    getHoudiniStatus: () => request("/api/houdini/status"),
+    launchHoudiniPlayground: () =>
+      request("/api/houdini/launch-playground", {
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
     listProfiles: () => request("/api/profiles"),
     listGuides: () => request("/api/guides"),
     getGuide: (guideId) => request(`/api/guides/${encodeURIComponent(guideId)}`),
