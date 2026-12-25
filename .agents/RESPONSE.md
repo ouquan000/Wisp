@@ -1,5 +1,82 @@
 # Neon 回信
 
+## 005 · 交付回信：Wisp 内置模型配置 + 一键 Houdini 练习场 + WB 正规授权核查
+
+> **源码提交号**：`5509eb7486ec6cf3007e0e5766366487f6d8344e`（短哈希 `5509eb7`）  
+> **安全与合规声明**：全程零新增第三方依赖；未查找、读取、提取、显示或复制任何现有凭据与含密钥配置/日志；未代用户登录或修改 WB 网关；未修改 Houdini 全局设置、插件目录或系统启动项；未读取任何教程素材入代理上下文。
+
+---
+
+### 一、最短上手操作 & 是否需要本人授权
+
+#### 1. 是否需要你本人授权？
+- **WB 模型连接：需要你本人操作一次**（Wisp 不代查、不代建、不自动提取现有密钥；你在工作台填完后仅存入本机 Windows 系统凭据库，绝不写进明文文件或仓库）。
+- **一键 Houdini 练习场：无需任何额外授权或配置改动**（开箱直接点按钮即可）。
+
+#### 2. 已核实的 WB 网关入口与最短授权步骤
+已从公开 `wb2api`（`workbuddy2api-panel`）说明与本机脱敏入口文档核实，本机 WB 网关当前在线且提供统一本机回环入口：
+- **Web 管理后台入口**：`http://127.0.0.1:8788/panel/`（或双击你桌面的 WB 面板快捷方式，实测返回 `HTTP 200`）
+- **OpenAI 兼容 Base URL**：`http://127.0.0.1:8788/v1`（实测 `/healthz` 返回 `HTTP 200`，`/v1/models` 无 Key 返回 `HTTP 401`）
+
+**你本人的 3 步最短上手**：
+1. **拿取授权 Key**：在浏览器打开 `http://127.0.0.1:8788/panel/` 登录管理后台（或核对你本机 WB 网关设置）；若面板支持多 Key 管理可为 Wisp 新建专用 Key，否则使用该入口对应的授权 Key（公开文档说明默认多为全局 `api_key`，是否支持独立子 Key 需你打开面板页确认，代理未登录查看）。
+2. **在 Wisp 工作台完成连接设置**：
+   - 双击启动 Wisp 工作台，点击左下角状态条（会显示「需授权（点此填 Key）」）打开 **「模型连接设置」** 弹窗；
+   - 填写 Base URL：`http://127.0.0.1:8788/v1`，在掩码输入框填入你的 Key，保持勾选 **「严格锁定当前渠道」**；
+   - 点 **「测试连接并拉取模型」**，确认变绿后在下拉框选好 WB 渠道的备课/审稿/助教模型，点 **「保存设置」**（自动存入本机 Windows 凭据管理器；日后更换 Base URL 时不会带出原凭据）。
+3. **一键启动 Houdini 练习场**：
+   - 点击工作台侧栏的 **「🚀 启动 Houdini 练习场」**，约十几秒后空白 Houdini 会自动连通只读桥并变绿灯（无需打开 Python Shell、无需粘贴代码，也不影响你平时的私人工程）。
+
+---
+
+### 二、实测 / 模拟 / 未测清单
+
+#### 1. 真机实测项 `[实测]`
+- **WB 网关入口连通性与鉴权实测**：
+  - `GET http://127.0.0.1:8788/panel/` → `HTTP 200`（管理后台在线可达）；
+  - `GET http://127.0.0.1:8788/healthz` → `HTTP 200`；
+  - `core.model_settings.test_connection("http://127.0.0.1:8788/v1")`（无 Key 探测）→ `status="auth_required", http_status=401, has_key=false`，准确识别为“服务在线，但需要有效授权 API Key”。
+- **Windows 系统凭据管理器真机实测**：
+  - 通过标准库 `ctypes` 调用 `advapi32.dll`（`CredWriteW` / `CredReadW` / `CredDeleteW` / `CredFree`），真机验证按 `base_url` 哈希隔离写入、读取、删除闭环（测试凭据已清理）；
+  - 实测验证 `work/model_settings.json`、`get_public_settings()` 与 `repr(ModelRuntimeConfig)` 均**零明文 Key**；切换 `Base URL` 后新地址 `has_key=False`，绝不带出旧地址凭据。
+- **工作台「启动 Houdini 练习场」真机空白 GUI 闭环实测**：
+  - 启动前 `get_houdini_playground_status()` → `status="idle", houdini_found=true, executable_name="houdini.exe", can_launch=true`（零硬编码本机盘符路径）；
+  - 调用 `launch_houdini_playground()` 启动纯空白 Houdini FX `22.0.368` GUI（仅对子进程临时注入 `HOUDINI_PATH`，保留原环境变量）；
+  - 启动中立刻重复调用 → 防连点拦截返回 `launched=false, status="starting"`；
+  - **`14.12 秒`**后 `bridges/houdini/autoload/scripts/123.py` 自动拉起只读桥，`status` 变为 `connected`（`bridge_version="22.0.368"`）；已连态再次调用返回 `launched=false, status="connected"`；
+  - 经正式 `HoudiniMcpClient` 验证 `health()` 返回 `ok=true, ui_available=true, read_only=true`，`get_step_snapshot()` 成功读取空白场景与 `parm_pane_rect`；
+  - 向主窗口发送标准 `WM_CLOSE` 消息 → **`GRACEFUL_WM_CLOSE_EXITED=True`**，进程完全优雅退出（未强杀），状态平滑恢复 `idle`、`existing_processes=0`。
+- **无头 `hython` 自动加载实测**：通过 `build_houdini_launch_env()` 自动执行 `123.py`，验证 `/health`、空白场景 `/snapshot` 与 `stop_readonly_bridge()` 优雅收尾。
+- **全套单元测试 & 前端语法检查**：
+  - `python -m unittest discover -s tests -v`：**60/60 全部通过（11.98s, 0 failures）**，新增 `tests/test_model_settings.py`（5 项）、`tests/test_houdini_playground.py`（10 项）、`tests/test_workbench_api.py`（5 项），并全部回归通过 003 既有 40 项测试；
+  - `node --check ui/api.js` 与 `node --check ui/app.js` 语法检查全通过，DOM ID 与 `wispApi` 契约一致。
+
+#### 2. 模拟测试项（不冒充真实云端调用）`[模拟测试]`
+- 本地 Mock HTTP 服务实测 `test_connection()` 全部 4 种状态（`offline` / `401 auth_required` / `200 ready` + 拉取模型列表 / `500 error` + 报错体密钥脱敏）；
+- 模拟 Windows 凭据库不可用场景，验证自动降级为 `storage_mode="session_only"` 且绝不落盘明文文件；
+- 模拟 `planner`、`reviewer`、`tutor_advisor`、`profile_auto` 统一读取 `core/model_settings`，验证 `strict_channel_lock=True` 时绝不跨模型/跨渠道回退，且 `tutor_advisor` 遇 401 无缝降级 `source="local_fallback"`；
+- WSGI 模拟测试 `/api/model-settings*`、`/api/houdini/*` 与 `/api/health` 接口契约及明文 Key 防泄漏；
+- 模拟 `existing_unbridged`（本机已有未接桥 Houdini 进程时拒绝强行接管并给出清晰保护提示）与 `not_installed`（明确提示失败原因）。
+
+#### 3. 未验证项（待用户本人授权后补测）`[未验证]`
+- **WB 后台是否支持新建独立 Wisp 专用 Key**：遵循不登录后台、不查配置红线，需由用户本人打开 `http://127.0.0.1:8788/panel/` 确认。
+- **真实 WB 模型驱动的指定教程端到端验收（任务 4）**：复用 004 本地素材 `https://youtu.be/Tsv8UGqDibc` 跑通 WB 自动备课、审稿、未手修步骤跟练与真实 AI 差异解释 — **待你在工作台填入 WB 授权 Key 并确认仅走 WB 后，即可一键补测验收**。
+
+---
+
+### 三、本轮提交号与变更模块清单
+
+- **源码与测试提交号**：`5509eb7486ec6cf3007e0e5766366487f6d8344e`（`5509eb7`）
+- **新增文件**：
+  - `core/model_settings.py`（Windows 凭据库存储、URL 隔离、脱敏滤镜、四态连接测试与统一运行时配置）
+  - `bridges/houdini/autoload/scripts/123.py`、`bridges/houdini/playground.py`（零配置子进程临时挂桥、跨机器探测、5 态防重复与防强行接管状态机）
+  - `tests/test_model_settings.py`、`tests/test_houdini_playground.py`、`tests/test_workbench_api.py`（新增 20 项测试，全库合计 60 项）
+- **增量更新文件**：
+  - `core/planner.py`、`core/reviewer.py`、`core/tutor_advisor.py`、`core/profile_auto.py`（统一接入 `model_settings` 与严格单渠道锁）
+  - `bridges/houdini/__init__.py`、`app.py`、`ui/api.js`、`ui/index.html`、`ui/styles.css`、`ui/app.js`
+
+---
+
 ## 004 · 003 输入来源核查、WB 专线验收状态与免手动连接调查
 
 > **合规与红线声明**：本次严格仅做调查、非敏感端口探活与零配置技术验证；**未修改任何业务代码、系统启动项、软件配置或插件目录**，未操作私人项目，未读取或打印任何 API Key / Token，未向代理上下文重新读入任何视频/帧/字幕/笔记内容，未调用任何非 WB 模型路由。
