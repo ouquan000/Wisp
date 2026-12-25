@@ -1,5 +1,123 @@
 # Neon 回信
 
+## 002 · 真机复核调查报告：三软件安装定位、真实界面可读性与只读接口实测
+
+> **协作与合规声明**：本次由主代理并行分派 **3 名只读子代理**分别完成 Blender、Houdini、After Effects 的本机安装定位、静态定义与无头接口探测；随后由主代理**严格串行**逐一在空白非敏感测试场景下完成前台 GUI、Windows UIA、本地 OCR 与悬浮层焦点实测（测完即关闭不保存、无残留进程）。全程未修改任何业务代码、插件目录、软件配置或注册表，未安装依赖，未触碰任何私人工程，未上传桌面截图或私人路径。
+
+---
+
+### 一、简短结论
+
+1. **纠偏与本体确认：三款软件本机均已完整安装** `[实测]`：
+   - **Blender**：Steam 渠道安装（经快捷方式与 Steam 应用清单定位），精确版本 **`5.2.2 LTS`**（内置 Python 3.13，支持 `--factory-startup` 纯净空白启动）。
+   - **Houdini**：独立目录安装（经桌面快捷方式定位），精确版本 **`Houdini FX 22.0.368`**（内置 Python 3.13.10 + `PySide6 6.8.3`，本地商业许可正常，无授权弹窗）。
+   - **After Effects**：独立目录安装，精确版本 **`25.5.0.4`**（中文界面 `zh_CN`，ExtendScript / CEP / UXP 运行时组件齐全）。
+
+2. **推翻 001 的一项关键理论推测：三款软件的主界面控件树对 Windows UIA 均不可穿透，连 Houdini 22 的主参数面板也不是细粒度 Qt 子控件树** `[实测]`：
+   - **Blender 5.2.2**：折叠态与弹出菜单展开态，UIA 均仅见 1 个顶层窗口（`UIA_COUNT=1`），零子控件。
+   - **Houdini 22.0.368**：主进程全部 Qt 控件仅 93 个壳层对象（无 `QMenuBar`、`HParmDialog` 或独立参数控件），核心界面由自研 SI 引擎绘制；UIA 对主界面与参数面板均零命中（`UIA_HITS=0`），**唯一惊喜是展开顶部菜单时 UIA 暴露了弹出菜单外框矩形**。
+   - **AE 2025**：UIA 共 31 个节点全部为 Drover 容器壳（`DroverLord - Frame Window` / `TabPanel Window`），无任何菜单项、折叠组或参数名（`UIA_HITS=0`），但**暴露了各停靠面板框架的屏幕矩形**。
+
+3. **逐级高亮接力与不收起菜单在真实自绘软件上验证成功** `[实测]`：
+   - 在 **Blender 5.2.2**（`Add Modifier → Generate → Bevel` 弹出菜单 + `Geometry → Clamp Overlap` 折叠抽屉）与 **Houdini 22.0.368**（`Render → Create Render Node → Other Output Nodes` 顶部多级菜单 + `Collisions and Limits → Detect Collisions` 折叠文件夹）真机实测中，**现有 Wisp 呼吸发光框与全屏聚光灯均不抢占焦点、不收起任何一级自绘菜单**（`fg_same=True, menu_still_open=True`）。
+   - 同时实测发现了第二处 OCR 匹配缺陷：现行 `_score_text_match` 对极短候选词反包含（`cand in qc`）打分过高，在 Houdini 折叠态搜索 `Detect Collisions` 时误以 `0.737` 命中了 2 字母碎词 `'et'` `[实测]`。
+
+4. **只读场景数据获取：Blender 与 Houdini 原生接口已真机跑通，AE 受安全首选项默认关闭阻塞；三者均尚未接入 Wisp** `[实测]`：
+   - **原生接口 vs Wisp 现状**：Wisp 当前业务代码**尚未接通任何一款软件的只读接口**；本次实测均通过独立只读探针验证原生接口能力。
+   - **Blender (`bpy`)** 与 **Houdini (`hou`)** 均已在空白测试场景中零误差只读取得实际参数与节点连线；且在 Houdini GUI 中**实证手动点击折叠文件夹后 `folder_set.eval()` 实时从 `[0]` 变为 `[1]`**。
+   - **AE (`ExtendScript`)** 在不改配置的红线下，实测无头探针受限于默认未开启“允许脚本写入文件和访问网络”安全首选项（未能写出结果 JSON）；且前台自动化因焦点保护与强制结束触发安全模式提示，AE 前台菜单接力与效果控件折叠组真机交互暂停并列为未验证项。
+
+---
+
+### 二、三款软件真机实测对照表
+
+| 对比维度 | Blender `5.2.2 LTS` | SideFX Houdini FX `22.0.368` | Adobe After Effects `25.5.0.4` |
+| --- | --- | --- | --- |
+| **本机安装定位** | 已安装（Steam 清单定位）`[实测]` | 已安装（桌面快捷方式定位）`[实测]` | 已安装（中文界面）`[实测]` |
+| **Wisp 当前是否已接通** | 未接通（仅独立探针实测）`[源码判断]` | 未接通（仅独立探针实测）`[源码判断]` | 未接通（仅独立探针实测）`[源码判断]` |
+| **空白场景只读参数/连接** | **已实测通过**：`Cube` 变换、`Bevel` 参数（`width=0.15, segments=3, use_clamp_overlap=True`）、默认材质节点连线（`Principled BSDF → Material Output`）`[实测]` | **已实测通过**：`box → polybevel::3.0` 端口连线、`display/render flag`、`offset=0.08, divisions=2` `[实测]` | **卡点受阻**：无头安全探针正常退出但未生成输出，因默认未开启脚本写文件安全首选项（遵循不改配置红线未强行开启）`[实测]` |
+| **实测多级路径** | 菜单：`Add Modifier → Generate → Bevel`<br>抽屉：`Bevel → Geometry → Clamp Overlap` | 菜单：`Render → Create Render Node → Other Output Nodes`<br>文件夹：`Offsetting → Collisions and Limits → Detect Collisions` | 菜单：`效果 → 模糊和锐化 → 高斯模糊`<br>折叠组：`效果控件 → 高斯模糊 → 模糊度/重复边缘像素` |
+| **静态菜单/面板定义** | `bl_ui/` 可读多级 `Menu` 类与纯 Python `Panel`；但 **Bevel 内部 `Geometry` 抽屉由 C++ 绘制，静态源码不可见** `[实测]` | `MainMenuCommon.xml`、`OPmenu.xml`、`PARMmenu.xml` 完整可读 4 级静态菜单；参数层级由节点 `ParmTemplateGroup` 提供 `[实测]` | 仅本地化字典可见文案键（且暴露“效果”五重同名冲突）；无完整静态菜单树 `[实测]` |
+| **Windows UIA（折叠 vs 展开）** | 折叠态与菜单展开态均 **`UIA_COUNT=1`**（仅顶层 `GHOST_WindowClass`），名称/层级/展开态/坐标均不可读 `[实测]` | 折叠/展开文件夹均 `UIA_HITS=0`（主界面不可穿透）；**展开顶部菜单时多出弹出菜单外框矩形**，但读不到内部菜单项名称 `[实测]` | 常态 `UIA_TOTAL=31, UIA_HITS=0`，全为 Drover 容器壳，读不到名称/展开态；**仅暴露各停靠面板框架矩形** `[实测]`；展开菜单后 `[未验证]` |
+| **原生接口查 UI 折叠态与坐标** | **名称/层级/折叠态**：`Panel` 无 `is_closed`，`Geometry` 抽屉无展开态属性（仅整张卡片有 `mod.show_expanded`）；<br>**坐标**：无单控件坐标，但 `Area`/`Region` 可精确提供面板矩形 ROI，`SpaceProperties.context` 可读当前标签页 `[实测]` | **所属文件夹与展开态均可直读**：`containingFolders()` 查层级，`Collapsible` 看 `eval()[0]`（**GUI 点击展开实测实时 `0→1`**），`Tabs` 看 `eval()[0]==idx`，`Simple` 恒展开（不可用 `isVisible()`）；<br>**坐标**：无细粒度参数 Qt 控件，但 `PaneTab._qtScreenGeometry()` 精确返回参数面板矩形 ROI `[实测]` | **展开态与坐标均不可读**：ExtendScript DOM 无 `PropertyGroup` 折叠状态与屏幕坐标属性 `[文档与架构判断]` |
+| **OCR（未展开 vs 逐级展开）** | 折叠态命中 `Add Modifier` / `Geometry`，`Clamp Overlap=None`；逐级展开后均 `score=1.0` 精准定位（`372–640 ms`）`[实测]` | 折叠态命中 `Collisions and Limits`，`Detect Collisions` 被短词误匹配；展开后精准命中 `Detect Collisions` 及两级菜单（`score=1.0`, `525–716 ms`）`[实测]` | 源码与合成界面已复现 001 误框根因；真实 AE 前台菜单与效果控件折叠组实测受焦点/启动恢复弹窗阻断 `[未验证]` |
+| **逐级高亮是否收起菜单** | **否**：一级/二级弹出菜单在呼吸框与全屏聚光灯下均保持开启且不抢焦点 `[实测]` | **否**：一级/二级顶部菜单在呼吸框与全屏聚光灯下均保持开启且不抢焦点 `[实测]` | Win32 原生菜单已证不收起 `[001 实测]`；真实 AE Drover 菜单尚未在真机前台完成闭环验证 `[未验证]` |
+
+---
+
+### 三、分软件详细实测证据
+
+#### 1. Blender `5.2.2 LTS` 实测证据 `[实测]`
+- **静态定义边界**：
+  - 在 `scripts/startup/bl_ui/properties_data_modifier.py` 核实：`DATA_PT_modifiers` → `OBJECT_MT_modifier_add` → `OBJECT_MT_modifier_add_generate` → `object.modifier_add(type='BEVEL')`，且菜单带 `SEARCH_ON_KEY_PRESS` 标记；结合 `bpy.app.translations` 可精确映射官方中文译名（`添加修改器` / `生成` / `倒角` / `几何数据` / `钳制重叠`）。
+  - 但修改器堆栈由 `layout.template_modifiers()` 交给 C++ 绘制，在 `bl_ui/` 与 `bpy.types` 中均不存在 `Bevel` 内部 `Geometry` 折叠抽屉的 Python 面板类，静态定义无法获知 `use_clamp_overlap` 归属于 `Geometry` 抽屉。
+- **原生 `bpy` 属性实证（无头 + GUI）**：
+  - 空白默认场景直读：`Cube` 变换、默认 `Material` 节点连线 `[('Principled BSDF', 'BSDF', 'Material Output', 'Surface')]` 及 `Principled BSDF` 全部输入默认值；纯内存添加 `BEVEL` 修改器后完整暴露 38 项 RNA 属性（`width=0.15`、`segments=3`、`use_clamp_overlap=True`、`show_expanded=True`）。
+  - `bpy.types.Panel` 仅暴露 21 项 RNA 属性，**确认不存在 `is_closed`**，且 `Area`/`Region` 无运行期 `panels` 集合；但 GUI 下实时拿到 `PROPERTIES` 区的 `WINDOW` Region 矩形，经左下原点 Y 轴翻转精确映射到物理屏幕 ROI `(2150, 389, 2557, 1565)`，同时 `SpaceProperties.context == 'MODIFIER'` 可直接验证用户是否已切到修改器标签页。
+- **真机 UIA、OCR 与菜单接力实测**：
+  - UIA 在折叠态与弹出菜单展开态均仅返回 1 个窗口节点（`GHOST_WindowClass`）。
+  - 折叠抽屉：收起时在 `bpy` 提供的属性面板 ROI 内命中 `Geometry`（`score=1.0`, `316.5ms`），`Clamp Overlap` 返回 `None`（`293.1ms`）；套 Wisp 高亮后点击 `Geometry` 展开，立即命中 `Clamp Overlap`（`score=1.0`, `463.1ms`），再亮高亮框 `fg_same=True`。
+  - 多级弹出菜单：点击 `Add Modifier`（`586.8ms`）→ 一级命中 `Generate`（`score=1.0`, `371.9ms`）→ 亮 Wisp 呼吸框后 **`fg_same=True, menu_still_open=True`** → 悬停展开二级 → 命中 `Bevel`（`score=1.0`, `639.7ms`）→ 亮呼吸框及开启全屏聚光灯后均 **`fg_same=True, menu_still_open=True`**。
+
+#### 2. Houdini FX `22.0.368` 实测证据 `[实测]`
+- **静态定义**：
+  - 安装目录确认存在 `MainMenuCommon.xml`（1,177 行）、`OPmenu.xml`（2,187 行）、`PARMmenu.xml`（395 行）等 70+ 个菜单 XML，实查 `MainMenuCommon.xml` 完整定义 4 级路径 `Render (render_menu) → Create Render Node (render_create_submenu) → Other Output Nodes (render_crete_subsubmenu) → Geometry (h.create_geometry)`；建模工具架（`Create`/`Modify`）位于 `toolbar/*.shelf`。
+- **原生 `hou` 只读场景与“所属文件夹 vs 当前展开状态”实证（无头 + GUI）**：
+  - 空白内存场景建 `box → polybevel::3.0 → scatter::2.0`，零误差读出 `inputConnections()`、Display/Render Flag 及各参数求值（`offset=0.08`, `divisions=2`, `npts=1000`）。
+  - **关键区分实证**：
+    1. **所属文件夹层级**由 `parm.containingFolders()`、`containingFolderIndices()`、`containingFolderSetParmTuples()` 返回（如 `detectcollisions` 返回 `('Offsetting', 'Collisions and Limits')`）。
+    2. **当前展开状态**必须按 `FolderSetParmTemplate.folderType()` 分类解读：
+       - `Collapsible`：`containingFolderIndices()` 恒为 `0`，展开态由 **`folder_set.eval()[0]`** 决定（`0`=折叠、`1`=展开）。**GUI 真机实证**：初始 `collisions_eval == [0]`；在参数面板真实点击 `Collisions and Limits` 展开后，再次读取 **`collisions_eval` 实时跳变为 `[1]`**！
+       - `Tabs` / `RadioButtons`：判定 **`folder_set.eval()[0] == folder_index`**（`scatter::2.0` 的 `Options` / `Output Attributes` 实测切换 `0 ↔ 1` 准确）。
+       - `Simple`：虽返回 `eval=(0,)`，但属于不可折叠的常驻分组框，必须视为恒展开。
+    3. **`parm.isVisible()` 不可用于判断折叠态**：实测 `detectcollisions.isVisible()` 在折叠前后恒为 `True`；`ignorebridgededges.isVisible()` 在 GUI 默认条件下恒为 `False`（仅反映 Hide-When 条件隐藏规则）。
+- **Qt 控件树与 Windows UIA 实证（纠偏 001 推测）**：
+  - 运行态 `PySide6` 版本为 `6.8.3`（无 `PySide2`）；无头 `hython` 中 `hou.qt` 被显式移除，仅 GUI 可用。
+  - GUI 主进程 `QApplication.allWidgets()` 总计仅 **93 个控件**（`QWidget:39`, `QLabel:14`, `QScrollBar:8`, `QOpenGLWidget:7` 等），**不存在 `QMenuBar`、`HParmDialog` 或独立参数文本框/复选框 Qt 控件**；但 `hou.PaneTab._qtScreenGeometry()` 直接给出 Parameter Pane 精确矩形 `[1743, 186, 816, 620]`。
+  - UIA 折叠与展开文件夹前后均为 `UIA_TOTAL=37, UIA_HITS=0`（37 个节点全来自 QML 启动欢迎窗，主界面无穿透）；**展开 `Render` 菜单时 UIA 增至 39 个节点，多出弹出菜单壳层矩形 `(126, 79, 500, 415)`，但内部菜单项名称仍不可读**。
+- **OCR 与逐级高亮不收起菜单实测**：
+  - 折叠文件夹：折叠态命中 `Collisions and Limits`（`308.4ms`），搜 `Detect Collisions` 时因现行短词反包含规则误命中 `'et'`（`score=0.737`）；点击展开后精准命中 `Detect Collisions`（`score=1.0`, `716.0ms`），高亮框 `fg_same=True`。
+  - 多级菜单：`Render` → 点击展开 → `Create Render Node`（`score=1.0`, `541.8ms`）→ 亮呼吸框与开全屏聚光灯均 **`fg_same=True, menu_still_open=True`** → 悬停展开二级 → `Other Output Nodes`（`score=1.0`, `525.5ms`）→ 亮呼吸框 **`fg_same=True, menu_still_open=True`**。
+
+#### 3. After Effects `25.5.0.4` 实测与源码复核证据
+- **中文 UI 五重同名碰撞与 001 误框根因** `[实测(本地化字典) + 源码判断]`：
+  - 本机中文语言字典核实，AE 默认工作区同时存在 **5 处含“效果”的 UI 文案**：顶栏菜单 `效果(&T)`、顶栏右侧工作区标签 **`效果`（完全同名）**、左侧面板 `效果控件`、右侧面板 `效果和预设`、时间轴图层属性 `效果`。
+  - Wisp 源码三处根因精确定位：
+    1. `overlay/locator.py` L160–L173 `_build_query_variants()` 将多级路径拍平，使父级词 `"效果"` 与终极目标平级竞争；
+    2. `overlay/locator.py` L176–L207 `_choose_local_roi()` 默认落入左侧参数面板，即便传 `panel_hint="菜单"` 其纵向 ROI（`0..12%`）仍过深，会向下吞入下方标签行且横向覆盖右侧工作区 `"效果"`；
+    3. `overlay/locator.py` L138–L157 `_score_text_match()` 给子串包含 `0.86+` 高分（`效果` 匹配 `效果控件` 得 `0.92`），且 `cand in qc` 分支导致极短 2 字符噪声词也可拿 `0.72+` 分；另外 `core/frame_ocr.py` 中的 `enhance_dark_blue` 深色蓝字增强未接入 `overlay/locator.py`。
+- **真机 Windows UIA 实证** `[实测]`：
+  - 在运行中的空白 AE 2025 主窗（`AE_CApplication_25.5`）上实测 `UIA_TOTAL=31, UIA_HITS=0`，子节点全部为 `DroverLord - Frame Window` / `OS_ViewContainer` / `DroverLord - TabPanel Window` 壳层（仅搜索框露出匿名 `Edit`），**完全读不到顶栏菜单、效果名、折叠状态与参数控件**；但各停靠面板框架矩形可读（如左侧框 `(31, 155, 518, 1122)`、合成框 `(518, 155, 2060, 1122)`、时间轴框 `(31, 1122, 2060, 1569)`）。
+- **只读 ExtendScript 探针与权限卡点实证** `[实测]`：
+  - 确认本机 AE 2025 无既有用户 `Prefs.txt`，默认关闭 `Pref_SCRIPTING_FILE_NETWORK_SECURITY`。
+  - 纯 ES3 守卫脚本（先查安全首选项，未开则不强行写盘直接退出）经 `AfterFX.com -noui -m -r` 实测耗时 `5638 ms`、`exit_code=0`、无弹窗、未产出输出文件；向已运行 GUI AE 投递 `AfterFX.com -r` 实测 `317.5 ms` 即异步返回 `exit_code=0`（不等待脚本结束也不回传 `app.exitCode`）。
+
+---
+
+### 四、未验证项与实测卡点（不猜测）
+
+1. **AE 2025 前台菜单接力、效果控件折叠组与深色蓝字 OCR 对比** `[未验证]`：
+   - **卡点**：非交互后台进程启动 AE 时受 Windows 前台焦点锁限制（主窗位于后台被遮挡），随后强行结束测试进程触发了 AE 异常退出后的安全模式恢复提示框，为遵守“不盲点弹窗、不改软件配置”原则，已暂停 AE 前台自动点击测试。需由用户在真实前台打开空白 AE 2025 后再配合执行 1 次约 30 秒的只读菜单接力与效果控件实测。
+2. **AE 2025 空白合成只读拉取 `ADBE Gaussian Blur 2` 参数 JSON** `[未验证]`：
+   - **卡点**：受限于 AE 默认安全首选项未开启（文件写入与本地 Socket 均受该项管控），在未获用户确认前未修改 AE 首选项，故未能在真机实盘读回 `.jsx` 采集的 JSON。
+3. **跨软件“鼠标直接点击 HUD 卡片按钮”是否导致已展开自绘菜单收起** `[未验证]`：
+   - 本次已实证高亮层弹出/刷新/聚光灯不收起 Blender 与 Houdini 菜单；但鼠标点向菜单外部的 HUD 按钮通常仍会触发宿主菜单自动收起，后续交互建议继续坚持菜单期用键盘热键（`Alt+R` / `Alt+S`）控制。
+
+---
+
+### 五、后续建议（供龙娘与用户拍板，暂不开发）
+
+1. **三软件统一技术路线已彻底清晰：“面板 ROI 锚定 + 分级接力 OCR + 独立只读状态采集器”**：
+   - **界面定位层（跨三软件统一）**：放弃指望 Windows UIA 或 Qt 树直接拿按钮坐标；改为利用三软件各自**已实证可读的粗粒度区域矩形**（Blender `Area`/`Region`、Houdini `_qtScreenGeometry()` + UIA 弹出菜单外框、AE `DroverLord - Frame Window` + 严格顶栏左半 ROI）大幅收窄 OCR 范围，再叠加**有序分级路径接力**（一次只匹配当前级、禁止扁平拆词、提高短词反包含门槛并给精确匹配最高权重），即可通吃三款自绘软件的多级菜单与折叠抽屉。
+   - **状态验证与助教反馈层**：
+     - **Blender** 与 **Houdini** 的只读数据桥接零授权门槛、技术链路已 100% 实证打通（Houdini 甚至能直读折叠文件夹实时 `0/1` 展开态，能主动感知用户何时展开了父级！），**最适合优先做成 Wisp 第一版“只读采集 + 差异原理解释”参考实现**；
+     - **AE 2025** 若要接通只读场景数据，需要用户先拍板是否允许开启 AE 的“允许脚本写入文件和访问网络”首选项，以及接受哪种轻型只读桥接部署方式（零改插件目录的用户级脚本 vs 后续 UXP 扩展）。
+2. **建议下一步确认的两个小动作**：
+   - **动作 A（补齐 AE 最后两块未验证拼图）**：由用户手动在前台打开一个空白 AE 2025 合成，Neon 只读复核顶部 `效果 → 模糊和锐化 → 高斯模糊` 接力、效果控件折叠/展开及蓝字增强 OCR；若用户同意临时勾选 AE 脚本安全首选项，顺手跑通 `.jsx` 只读参数采样。
+   - **动作 B（确定首个开发迭代范围）**：确认下一阶段是先修 `overlay/locator.py` 的「分级接力 + 严格 ROI + 短词防误匹配 + 前台窗口校验」通用定位底座，还是同步启动 Blender/Houdini 其中一款的只读场景桥接原型。
+
+---
+
 ## 001 · 调查报告：引导机制、只读场景接口与自绘 GUI 控件树
 
 > **声明**：本次仅执行只读代码审查、非敏感合成样例实测与公开技术架构调研；未改动任何业务代码、未安装依赖、未修改系统或软件配置、未连接私有工程、未调用联网付费接口。每项结论均明确标注 `[实测]` / `[源码判断]` / `[文档与架构判断]` / `[未验证]`。
