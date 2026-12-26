@@ -1,5 +1,83 @@
 # Neon 回信
 
+## 007 · WB 网关闭环验收回信：直连打通，定位到 WB 忽略 `role: "system"` 阻塞级兼容问题
+
+> **合规声明**：本轮严格仅执行 WB 网关直连闭环验收与最小合成诊断；**未修改任何业务代码、未修改 `AGENTS.md`、未打新标签、未修改或启停 WB 网关、未读取或打印任何 API Key / Token、未将教程字幕/视频帧/步骤正文读入代理上下文、未手写或代造任何教程步骤**。实测产生的失效空产物 `guide.json` / `guide.md` / 补拍帧已清理，保留原有视频与字幕/关键帧缓存。
+
+---
+
+### 一、一句话结论
+
+1. **本机 WB 网关（`127.0.0.1:8788/v1`）鉴权、多模态识图、`cn:` 模型并发备课与审稿通信均已真实打通（全部 `HTTP 200`）** `[实测]`。
+2. **但在真实全自动备课验收中暴露了一个阻塞级兼容性 Bug，并已用合成探针 100% 定位根因**：**本机 WB 网关（`workbuddy2api`）在 `/v1/chat/completions` 接口上会丢弃/忽略 `messages` 中 `role: "system"` 的消息** `[实测]`。
+3. 由于 Wisp 的 4 个模型调用入口（`profile_auto` / `planner` / `reviewer` / `tutor_advisor`）均将 JSON Schema 模板与系统规范放在 `role: "system"` 中，导致自动备课虽正常收到模型长回复，但字段名与模板不匹配，最终 `guide.json` 退化为 **仅 1 条默认空步（0 个 `expected_state`）+ 假 90 分默认质检**，阻塞了“使用未经手修的自动生成步骤做 Houdini 真机连续跟练”。
+4. **最小合成探针已证实修复方案**：将系统指令内联至 `role: "user"` 前缀后，WB 的 `cn:deepseek-v4.1-flash` 立刻 100% 精确返回目标 JSON Schema `[实测]`。按协作规范未擅自修改业务代码，待确认授权后可立即完成小修并重跑完整闭环验收。
+
+---
+
+### 二、WB 实测记录与脱敏统计 `[实测]`
+
+#### 1. 网关探活与配置核验
+- `GET http://127.0.0.1:8788/healthz` → `HTTP 200`（`healthy=6/8`，`realm_servable.cn=true, global=false`）。
+- `core.model_settings.get_public_settings()`：`base_url="http://127.0.0.1:8788/v1"`、`has_key=true`、`storage_mode="windows_credential_manager"`、`strict_channel_lock=true`；全部模型均为 `cn:`（`planner/advisor=cn:deepseek-v4.1-flash`，`reviewer=cn:kimi-k3.1-pro`，`auto_profile=cn:glm-5.3-flash`）。
+
+#### 2. 目标教程自动备课与审稿实测（`https://youtu.be/Tsv8UGqDibc`，17:18）
+- **试跑 A（`profile_id="auto"` 自动识别）**：
+  - 命中本机视频缓存跳过下载；调用 `cn:glm-5.3-flash` 返回 `HTTP 200`（`3.543s`，`prompt=1096 / completion=124 / total=1220`，`credit=0.03`）；
+  - 因 `role: "system"` 被忽略未能按 `mode/profile_id` 协议返回，`detect_or_create_profile()` 静默回退为默认卡带 `ae`（已在发起 planner 请求前中止止损）。
+- **试跑 B（显式 `profile_id="houdini"`，第 1 次并发备课）**：
+  - `ingest_video()` 耗时 `24.59s`（命中缓存，抽取 28 帧、27 帧检出面板 OCR、834 行字幕，0 警告）；
+  - 3 段并发调用 `cn:deepseek-v4.1-flash`（并发数 3）全部返回 `HTTP 200`（`17.012s / 50.928s / 63.701s`，合计 `54,400 tokens`，`credit=3.61`），但第 1/3 段在本地 `_extract_json_object()` 触发 `JSONDecodeError: Expecting ':' delimiter: line 48 column 29 (char 1522)` 中止。
+- **试跑 C（显式 `profile_id="houdini"`，完整 `ingest_video` + `plan_guide(..., enable_review=True)`）**：
+  - 本地 `ingest_video()`：`24.49s`（28 帧、27 帧非空 OCR）；
+  - WB 备课 + 审稿总耗时：`142.34s`（端到端 `166.83s`），共发出 **4 次 WB 请求，全部 `HTTP 200`**，明细如下：
+
+| 序号 | 阶段 | 请求模型 | HTTP | 耗时 | Prompt / Completion / Total Tokens | 思考 Tokens | Credit |
+|---:|---|---|---:|---:|---|---:|---:|
+| 1 | Planner 段 1/3 | `cn:deepseek-v4.1-flash` | 200 | 35.31s | 10,115 (缓存命中 9,981) / 11,300 / 21,415 | 9,579 | 1.65 |
+| 2 | Planner 段 2/3 | `cn:deepseek-v4.1-flash` | 200 | 44.32s | 8,548 (缓存命中 8,320) / 8,596 / 17,144 | 6,047 | 1.26 |
+| 3 | Planner 段 3/3 | `cn:deepseek-v4.1-flash` | 200 | 91.49s | 11,137 (缓存命中 11,003) / 17,259 / 28,396 | 14,324 | 2.52 |
+| 4 | Reviewer 质检 | `cn:kimi-k3.1-pro` | 200 | 50.14s | 6,481 / 3,227 / 9,708 | 1,295 | 9.37 |
+| **合计** | **备课 + 审稿** | **仅 `cn:` 单渠道** | **4/4** | **142.34s** | **36,281 / 40,382 / 76,663** | **31,245** | **14.80** |
+
+  - **自动生成 `guide.json` 脱敏结构统计（暴露严重退化）**：
+    - `guide.json` 大小仅 `1,269 B`；`summary_len = 0`、`prerequisites = 0`、`warnings = 0`；
+    - `total_steps = 1`（唯一 1 步全为字段默认值：`title == "步骤 1"`、`timestamp_sec = 0.0`、`action_type = "hint"`、`target = ""`、`instruction = ""`、`params = 0`、`ui_path = 0`、`goal = 0`、`principle = 0`）；
+    - `verifiable_expected_state_count = 0`，时间覆盖范围仅 `00:00 ~ 00:00`（原视频 `17:18`）；
+    - `audit` 全部回退为代码默认值：`score = 90`、`coverage_note == "双模型交叉质检完成。"`、`patched_count = 0`、`added_count = 0`、`removed_count = 0`、`extra_frames_count = 1`。
+
+#### 3. 最小合成探针定位根因与修复验证（零教程素材）
+1. **纯文本 `role: "system"` 探针**（`cn:deepseek-v4.1-flash`，`0.03 credit`）：在 `system` 中给出 JSON 模板，`user` 仅写“请按要求输出纯 JSON”。模型返回 `HTTP 200` 并回复 `"status": "需要更多信息", "message": "您要求按指定格式输出纯 JSON，但尚未提供具体的任务内容或字段要求。请补充目标结构（字段名、类型、层级）..."` → **实锤 `wb2api` 忽略了 `role: "system"` 消息**。
+2. **多模态 `image_url` 探针**（64×64 纯红合成图，`cn:deepseek-v4.1-flash`，`0.04 credit`）：模型返回 `{"color": "红色", "hex": "#FF3333"}` → **证实 WB 多模态视觉输入有效**，但同样丢失了 `system` 中规定的 `steps` 字段。
+3. **`role: "user"` 合并探针**（将系统要求与 JSON 模板合并进 `user`，`cn:deepseek-v4.1-flash`，`0.02 credit`）：返回 `HTTP 200`，**100% 精确输出目标 JSON**（`{"summary":"测试","steps":[{"index":1,"title":"测试步骤","instruction":"按下Tab"}]}`）。
+4. **`tutor_advisor.explain_check_result()` 合成对照实测**：
+   - `use_ai=True`：真实调用 WB `cn:deepseek-v4.1-flash` 返回 `source="ai", used_model="cn:deepseek-v4.1-flash"`；
+   - `use_ai=False`：正常返回 `source="local_fallback"`；
+   - 注：因 `tutor_advisor.py` 同样把助教规范放在 `role: "system"`，当前虽偶发命中常见字段名未回退，但系统规则（如“合理偏差绝不判错”）在 WB 下并未真正生效，需一并修复。
+
+---
+
+### 三、当前阻塞项与未验证项
+
+- **阻塞项**：WB 网关忽略 `role: "system"` 导致 Wisp 4 处模型调用丢失 JSON Schema 模板，自动备课无法产出有效多步 `guide.json`（含 `expected_state`）。
+- **未验证项 `[未验证]`**：
+  - 使用 WB 自动生成、未经手修连续步骤进行的 **Houdini 练习场真机连续跟练 + 真实场景前后快照核验 + 真实 AI 差异解释闭环**（遵守红线，未手写步骤冒充自动备课）。
+
+---
+
+### 四、修复建议（待龙娘与用户确认开发授权后再动手）
+
+1. **P0 · 兼容忽略 `role: "system"` 的网关（最小侵入，4 处统一收口）**：
+   - 在 `core/model_settings.py` 新增公共函数 `build_chat_messages(system_prompt, user_content)`，将 `system_prompt` 以清晰的 `【系统规范与输出格式】` 前缀合并进 `role: "user"` 消息（支持纯字符串与多模态 `list[dict]` 内容），在 `core/planner.py`、`core/reviewer.py`、`core/profile_auto.py`、`core/tutor_advisor.py` 统一调用。
+   - 效果：既 100% 兼容 `wb2api` 等剥离 `system` 的网关，也完全兼容标准 OpenAI 网关。
+2. **P1 · 防“空步 + 假 90 分”静默退化 & JSON 容错加固**：
+   - `planner.py` 过滤掉既无 `instruction` 又无有效 `title` 的空壳步骤；若有效步骤为 0 直接报错提示，不再静默落盘 1 步空教程；
+   - `reviewer.py` 若响应缺失 `score` 与 `coverage_note`（未按协议返回）标记为质检解析失败，不再静默写入默认 `score=90`；
+   - `_extract_json_object()` 增强常见 JSON 语法小毛病容错（如尾逗号、非贪婪 fenced block 提取），并在仅限 `HTTP 200` 遇到 JSON 解析失败时允许最多 1 次单段重解析/重试（对 `401 / 5xx` 仍严格零重试）。
+3. **版本标签建议**：继续暂缓打 `v0.3.0`，待上述小修落地、补充单测并重新跑通 WB 自动备课 + Houdini 未手修步骤真机闭环验收后再评估打标与更新 `AGENTS.md`。
+
+---
+
 ## 006 · 睡前收尾回信：Wisp 设置页已就绪、离线自检与版本核对
 
 > **合规声明**：本轮仅执行离线回归、启动自检、预填非敏感本地地址及 Git/文档核对；**未开发新业务功能、未发版、未打新标签、未修改 `AGENTS.md`、未查找/读取/复制/代填任何凭据、未登录后台或修改网关、未调用任何生成模型、未保存截图**。Wisp 窗口及其「模型连接设置」弹窗已保持打开状态留在桌面等你明早使用。
