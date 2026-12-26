@@ -159,6 +159,41 @@ class Test014BStepCheckerStrictness(unittest.TestCase):
         self.assertNotEqual(cleaned, "<omitted_expression_or_code>")
         self.assertIn("Not enough sources", cleaned)
 
+    def test_uniformscale_and_axis_component_aliases(self) -> None:
+        step = GuideStep(
+            index=10,
+            title="核验变换节点默认与Y轴缩放",
+            action_type="ocr_text",
+            target="Scale",
+            panel="parameters",
+            expected_state={
+                "required": {
+                    "node_types": ["xform"],
+                    "params": [
+                        {"node_type": "xform", "parm": "uniformscale", "expected": 1, "op": "eq", "label": "Uniform Scale"},
+                        {"node_type": "xform", "parm": "Scale Y", "expected": 0.3, "op": "eq", "label": "Scale Y"},
+                    ],
+                }
+            },
+        )
+        snap = {
+            "ok": True,
+            "network_path": "/obj/sphere_object1",
+            "nodes": [
+                {
+                    "name": "transform1",
+                    "type": "xform",
+                    "parms": {
+                        "scale": {"value": 1.0, "label": "Uniform Scale"},
+                        "sy": {"value": 0.3, "label": "Scale"},
+                    },
+                }
+            ],
+            "connections": [],
+        }
+        res = check_step(step, None, snap)
+        self.assertEqual(res.status, "matched")
+
 
 class Test014BHotkeysAndPanelGating(unittest.TestCase):
     """Issue #2: Space+G chord parsing, no partial trigger, numpad keys, and panel hit-testing."""
@@ -338,8 +373,8 @@ class Test014BGuiMappingRouting(unittest.TestCase):
             )
         self.assertIsNotNone(hit)
         assert hit is not None
-        # Expanded upward by ~54px (36*1.5) to cover 3D icon above 'Sphere' text
-        self.assertGreater(hit.rect[3] - hit.rect[1], 70)
+        # Expanded upward by ~45px (30*1.5) to cover 3D icon above 'Sphere' text without hitting tabs
+        self.assertGreater(hit.rect[3] - hit.rect[1], 65)
 
         p_rect = _expand_param_input_rect((1838, 527, 1957, 557), (1743, 186, 2559, 806), dpi_scale=1.0)
         self.assertGreater(p_rect[2], 2040)

@@ -1177,7 +1177,7 @@ def _match_network_node(nodes: list[dict[str, Any]], query: str) -> dict[str, An
             return n
     for n in nodes:
         name_l = str(n.get("name") or "").strip().lower()
-        if name_l and (q in name_l or name_l.startswith(q_canon)):
+        if name_l and (q in name_l or name_l in q or name_l.startswith(q_canon)):
             return n
     return None
 

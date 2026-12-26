@@ -631,7 +631,7 @@ def _expand_shelf_icon_rect(
     """Expand a top-shelf OCR text box upward so the highlight encloses both 3D icon and text label."""
     x1, y1, x2, y2 = text_rect
     scale = max(1.0, float(dpi_scale or 1.0))
-    icon_h = int(round(36 * scale))
+    icon_h = int(round(30 * scale))
     pad_x = int(round(4 * scale))
     wy1 = int(win_rect[1])
     return (max(int(win_rect[0]), x1 - pad_x), max(wy1, y1 - icon_h), min(int(win_rect[2]), x2 + pad_x), y2 + 2)
