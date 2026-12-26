@@ -30,7 +30,7 @@
 ## 二、Magpie Flash 额度分担凭据、反重力代理与思考强度核验 `[实测]`
 
 - **渠道核验结果（Kimi 3.2 Flash 优先 → DeepSeek 4.1 Flash 接手）**：查询 Magpie 本地非敏感模型清单（`http://127.0.0.1:3425/v1/models`，共 `25` 个模型）：
-  - **Kimi 3.2 Flash（首选）**：清单中**不存在**（仅含 `wb-panel/cn:kimi-k3.1-pro`，按红线严禁替换为 Pro）。
+  - **Kimi 3.2 Flash（首选）**：调查当时 Magpie 清单中**不存在**（仅含 `wb-panel/cn:kimi-k3.1-pro`，按红线严禁替换为 Pro）。事后排查确认为 Magpie 的 `wb-panel` 渠道未同步 WB 网关最新列表（WB 实际在线 27 个 `cn:` 模型，含 `cn:kimi-k3.2-flash`）。**回信后经用户明确授权**，已在备份原配置后仅同步 `wb-panel` 候选清单并启用 **`wb-panel/cn:kimi-k3.2-flash`**，热重载实测连通 `HTTP 200`（`996.3 ms`，`0.02 credit`），后续 `014-B` 起可直接优先调用。
   - **DeepSeek 4.1 Flash（备用接手）**：清单中**明确存在且授权可用**，准确模型 ID 为 **`wb-panel/cn:deepseek-v4.1-flash`**（渠道 `wb-panel`，1M 上下文，`text+image`，支持 `none/low/high/max` 思考档位，`pricing: null`），因此按任务单规则由该模型实际承担全部外包分析。
 - **反重力代理数量与常驻分工**：
   - 本轮开工时远端尚为 `2d4d0de`（未含常驻子代理补充），全程仅使用 **1 个反重力主代理、0 个反重力子代理**（严格满足总数 `<=3` 上限），由主代理独立统筹隔离桌面实测、代码审计、证据核验与报告定稿；未启动任何冗余反重力子会话（若下轮 `014-B` 需要，将按最新约定启用 1 个 High 强度常驻协调子代理）。
