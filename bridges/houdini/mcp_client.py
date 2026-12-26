@@ -369,6 +369,10 @@ class HoudiniMcpClient:
         """Check Houdini bridge health via MCP `houdini_health` tool."""
         return self.call_tool("houdini_health", {})
 
+    def heartbeat(self) -> dict[str, Any]:
+        """Fetch lightweight Houdini scene revision / pwd / selection heartbeat."""
+        return self.call_tool("houdini_heartbeat", {})
+
     def get_step_snapshot(
         self,
         focus_node_types: list[str] | None = None,

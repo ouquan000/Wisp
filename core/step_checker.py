@@ -36,7 +36,7 @@ _SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _CODE_LINE_RE = re.compile(
-    r"(?:\bimport\s+\w+|\bdef\s+\w+\s*\(|\bhou\.|@P\b|\bvector\s+\w+|\bfloat\s+\w+\s*=|;\s*$)",
+    r"(?:\bimport\s+\w+|\bdef\s+\w+\s*\(|\bhou\.|@P\b|\bvector\s+\w+\s*=|\bfloat\s+\w+\s*=|\bint\s+\w+\s*=)",
     re.MULTILINE,
 )
 
@@ -98,6 +98,21 @@ _PARM_ALIASES_BY_NODE: dict[str, dict[str, tuple[str, ...]]] = {
         "scale_vec": ("s",),
         "scale_uniform": ("scale",),
         "scale": ("s",),
+        "uniform scale": ("scale",),
+        "translate": ("t",),
+        "rotate": ("r",),
+    },
+    "sphere": {
+        "columns": ("cols",),
+        "cols": ("columns",),
+        "primitive type": ("type",),
+        "primtype": ("type",),
+        "radius": ("rad",),
+    },
+    "color": {
+        "color": ("color",),
+        "color type": ("colortype",),
+        "class": ("class",),
     },
 }
 _GLOBAL_PARM_ALIASES: dict[str, tuple[str, ...]] = {
@@ -105,6 +120,7 @@ _GLOBAL_PARM_ALIASES: dict[str, tuple[str, ...]] = {
     "rotate": ("r",),
     "scale": ("s",),
     "radius": ("rad",),
+    "columns": ("cols",),
 }
 _TUPLE_SUFFIX_GROUPS: tuple[tuple[str, ...], ...] = (
     ("x", "y", "z", "w"),
@@ -658,12 +674,73 @@ def _has_verifiable_expectations(expected_state: dict[str, Any]) -> bool:
             or req.get("connections")
             or req.get("display_node_type")
             or req.get("params")
+            or req.get("network_path")
+            or req.get("network_path_contains")
+            or req.get("pwd_contains")
         ):
             return True
     adj = expected_state.get("adjustable")
     if isinstance(adj, list) and len(adj) > 0:
         return True
     return False
+
+
+def _path_segments(raw_path: str) -> list[str]:
+    return [seg.strip().lower() for seg in str(raw_path or "").strip().split("/") if seg.strip()]
+
+
+def _network_path_matches(actual_path: str, expected_path: str, *, exact: bool = False) -> bool:
+    """Segment-aware Houdini network path matching (prevents partial substring collisions)."""
+    act_segs = _path_segments(actual_path)
+    exp_segs = _path_segments(expected_path)
+    if not act_segs or not exp_segs:
+        return False
+    if exact:
+        return act_segs == exp_segs
+    # Check contiguous segment subsequence or prefix-segment match (e.g. 'sphere_object1' or 'sphere')
+    n_exp = len(exp_segs)
+    for i in range(len(act_segs) - n_exp + 1):
+        window = act_segs[i : i + n_exp]
+        if window == exp_segs:
+            return True
+    # Also allow matching container prefix like expected='sphere_object' against 'sphere_object1'
+    if n_exp == 1:
+        exp_single = exp_segs[0]
+        if any(seg == exp_single or seg.startswith(exp_single) for seg in act_segs):
+            return True
+    return False
+
+
+def _format_val_compact(val: Any) -> str:
+    if isinstance(val, (list, tuple)):
+        parts = []
+        for x in val:
+            if isinstance(x, float):
+                parts.append(f"{x:g}")
+            else:
+                parts.append(str(x))
+        return "(" + ", ".join(parts) + ")"
+    if isinstance(val, float):
+        return f"{val:g}"
+    return str(val)
+
+
+def _build_concise_param_diff(label: str, actual: Any, expected: Any) -> str:
+    if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)) and len(actual) == len(expected):
+        axis_names = ("X", "Y", "Z", "W") if len(expected) <= 4 else tuple(str(i + 1) for i in range(len(expected)))
+        diffs = []
+        for idx, (av, ev) in enumerate(zip(actual, expected)):
+            an, en = _to_float(av), _to_float(ev)
+            if an is not None and en is not None:
+                if abs(an - en) > 1e-4:
+                    diffs.append(f"{label} {axis_names[idx]}：当前 {an:g} → 目标 {en:g}")
+            elif str(av).strip().lower() != str(ev).strip().lower():
+                diffs.append(f"{label} {axis_names[idx]}：当前 {av} → 目标 {ev}")
+        if diffs:
+            return "；".join(diffs[:2])
+    if actual is None:
+        return f"{label}：未读取到，目标 {_format_val_compact(expected)}"
+    return f"{label}：当前 {_format_val_compact(actual)} → 目标 {_format_val_compact(expected)}"
 
 
 def _evaluate_param_op(
@@ -977,6 +1054,8 @@ def check_step(
     req_connections: list[dict[str, Any]] = [c for c in (required.get("connections") or []) if isinstance(c, dict)]
     req_display_type: str = str(required.get("display_node_type") or "").strip()
     req_params: list[dict[str, Any]] = [p for p in (required.get("params") or []) if isinstance(p, dict)]
+    req_net_exact: str = str(required.get("network_path") or "").strip()
+    req_net_contains: str = str(required.get("network_path_contains") or required.get("pwd_contains") or "").strip()
 
     # Collect all node types relevant to this step
     relevant_types: list[str] = list(req_node_types)
@@ -1031,6 +1110,27 @@ def check_step(
     has_missing_node = False
     has_reasonable_deviation = False
     has_inconclusive_param = False
+
+    # 0c. Check required network container path / pwd (e.g. entering /obj/sphere_object1)
+    if req_net_exact or req_net_contains:
+        actual_pwd = str(after_snapshot.get("network_editor_pwd") or after_snapshot.get("network_path") or "").strip()
+        exp_net = req_net_exact or req_net_contains
+        is_exact = bool(req_net_exact)
+        if actual_pwd and _network_path_matches(actual_pwd, exp_net, exact=is_exact):
+            passed_items.append(f"已进入目标层级（{exp_net}）")
+        else:
+            has_missing_param = True
+            cur_disp = actual_pwd or "未知层级"
+            issues.append(
+                {
+                    "category": "wrong_network_context",
+                    "severity": "error",
+                    "expected": exp_net,
+                    "actual": cur_disp,
+                    "concise_diff": f"当前层级：{cur_disp} → 目标应进入 {exp_net}",
+                    "message": f"当前所在层级为 {cur_disp}，请先双击进入目标节点（{exp_net}）内部",
+                }
+            )
 
     # Helper: find active reasonable alternatives present in scene
     matched_alternatives: list[dict[str, Any]] = []
@@ -1388,6 +1488,7 @@ def check_step(
             )
         else:
             has_missing_param = True
+            concise = _build_concise_param_diff(label, last_actual, expected_val)
             issues.append(
                 {
                     "category": "missing_param",
@@ -1398,7 +1499,8 @@ def check_step(
                     "op": op,
                     "expected": _sanitize_value(expected_val),
                     "actual": _sanitize_value(last_actual),
-                    "message": f"必要参数 {label}（{parm_name}）未满足要求：{last_failure_detail}",
+                    "concise_diff": concise,
+                    "message": f"{concise}（{last_failure_detail}）",
                 }
             )
 
@@ -1526,6 +1628,17 @@ def check_step(
     elif has_reasonable_deviation:
         status = "reasonable_deviation"
         headline = "必要条件已通过（存在合理的自由调节差异，不算错）"
+    elif not passed_items:
+        # Strict anti-false-pass gate: NEVER pass with zero verified evidence!
+        status = "inconclusive"
+        headline = "无法确认：未读取到本步可核验的节点或参数证据"
+        issues.append(
+            {
+                "category": "no_verified_evidence",
+                "severity": "info",
+                "message": "当前快照中未匹配到本步对应的节点或参数证据，已拒绝自动判通过",
+            }
+        )
     else:
         status = "matched"
         headline = "这一步已正确完成！"

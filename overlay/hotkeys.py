@@ -47,7 +47,11 @@ _KEY_ALIASES = {
 
 
 def parse_hotkey_combo(combo: str) -> tuple[frozenset[str], str] | None:
-    """Parse strings like 'Ctrl+Y', 'Ctrl+Shift+C', 'Ctrl+Space', 'P', 'F3' into (mods, main_key)."""
+    """Parse strings like 'Ctrl+Y', 'Ctrl+Shift+C', 'Ctrl+Space', 'Space+G', 'P', 'F3' into (mods, main_key).
+
+    Supports Houdini-style hold-Space chord shortcuts (e.g. 'Space+G', 'Space+H') where
+    'space' acts as a modifier when paired with another key, and as main_key when alone or with Ctrl/Alt/Shift.
+    """
     raw = (combo or "").strip()
     if not raw:
         return None
@@ -58,18 +62,34 @@ def parse_hotkey_combo(combo: str) -> tuple[frozenset[str], str] | None:
         return None
 
     mods: set[str] = set()
-    main_key = ""
+    non_mods: list[str] = []
     for part in parts:
         if part in _MOD_ALIASES:
             mods.add(_MOD_ALIASES[part])
         elif part in _KEY_ALIASES:
-            main_key = _KEY_ALIASES[part]
+            non_mods.append(_KEY_ALIASES[part])
         elif len(part) == 1 and part.isalnum():
-            main_key = part
+            non_mods.append(part)
         elif part.startswith("f") and part[1:].isdigit():
-            main_key = part
+            non_mods.append(part)
         else:
-            main_key = part
+            non_mods.append(part)
+
+    if not non_mods:
+        return None
+    if len(non_mods) == 1:
+        main_key = non_mods[0]
+    else:
+        # Promote leading 'space' into hold-modifier when combined with another key (e.g. Space+G)
+        remaining: list[str] = []
+        for token in non_mods:
+            if token == "space":
+                mods.add("space")
+            else:
+                remaining.append(token)
+        if len(remaining) != 1:
+            return None
+        main_key = remaining[0]
 
     if not main_key:
         return None
@@ -112,6 +132,8 @@ def _normalize_pynput_key(key: keyboard.Key | keyboard.KeyCode) -> tuple[str | N
             return None, chr(vk).lower()
         if 0x30 <= vk <= 0x39:  # 0-9
             return None, chr(vk)
+        if 0x60 <= vk <= 0x69:  # Numpad 0-9
+            return None, chr(ord("0") + (vk - 0x60))
         if vk == 0x20:
             return None, "space"
         if 0x70 <= vk <= 0x7B:  # F1-F12
@@ -150,6 +172,7 @@ class GlobalHotkeyMonitor:
 
         self._lock = threading.Lock()
         self._active_mods: set[str] = set()
+        self._pressed_main_keys: set[str] = set()
         self._mod_press_ts: dict[str, float] = {}
         self._expected_combo: tuple[frozenset[str], str] | None = None
         self._spotlight_active = False
@@ -176,6 +199,7 @@ class GlobalHotkeyMonitor:
                 "ctrl": (0x11, 0xA2, 0xA3),
                 "shift": (0x10, 0xA0, 0xA1),
                 "alt": (0x12, 0xA4, 0xA5),
+                "space": (0x20,),
             }
             for mod_name in list(self._active_mods):
                 if (now - self._mod_press_ts.get(mod_name, now)) < 1.5:
@@ -228,8 +252,20 @@ class GlobalHotkeyMonitor:
             if not main:
                 return
 
+            # Track Space as a chord modifier when held (for combos like Space+G)
+            if main == "space":
+                self._active_mods.add("space")
+                self._mod_press_ts["space"] = time.monotonic()
+
+            # Ignore OS key-repeat while the same main key is already held down
+            is_repeat = main in self._pressed_main_keys
+            self._pressed_main_keys.add(main)
+            if is_repeat:
+                return
+
             self._heal_stuck_modifiers_locked()
-            mods_now = frozenset(self._active_mods)
+            # When main key itself is 'space' (e.g. Ctrl+Space), don't treat 'space' as a modifier of itself
+            mods_now = frozenset(m for m in self._active_mods if not (main == "space" and m == "space"))
 
             # 1. Hold Alt+S -> spotlight dim mode
             if mods_now == frozenset({"alt"}) and main == "s":
@@ -257,12 +293,12 @@ class GlobalHotkeyMonitor:
                 if self._debounced("quit"):
                     fire_cb = self._on_quit
 
-            # 3. Step target hotkey / quick_search trigger (guarded by foreground check)
+            # 3. Step target hotkey / quick_search trigger (guarded by foreground + panel check)
             elif self._expected_combo is not None:
                 exp_mods, exp_key = self._expected_combo
                 if main == exp_key and exp_mods.issubset(mods_now):
-                    # Require exact match for non-empty modifiers, or no Ctrl/Alt when expecting bare letter
-                    if exp_mods == mods_now or (not exp_mods and not (mods_now & {"ctrl", "alt"})):
+                    # Require exact modifier match (including Space chord) or no Ctrl/Alt/Space when expecting bare key
+                    if exp_mods == mods_now or (not exp_mods and not (mods_now & {"ctrl", "alt", "space"})):
                         step_hotkey_matched = True
 
         if step_hotkey_matched:
@@ -298,9 +334,14 @@ class GlobalHotkeyMonitor:
                 if mod == "alt" and self._spotlight_active:
                     self._spotlight_active = False
                     turn_off = True
-            elif main == "s" and self._spotlight_active:
-                self._spotlight_active = False
-                turn_off = True
+            elif main:
+                self._pressed_main_keys.discard(main)
+                if main == "space":
+                    self._active_mods.discard("space")
+                    self._mod_press_ts.pop("space", None)
+                if main == "s" and self._spotlight_active:
+                    self._spotlight_active = False
+                    turn_off = True
 
         if turn_off:
             try:

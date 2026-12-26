@@ -6,7 +6,7 @@ Run as:
 Protocol compatibility:
 - Supports standard newline-delimited JSON-RPC 2.0 (MCP stdio transport)
   AND Content-Length framed JSON-RPC 2.0 transparently.
-- Strictly exposes ONLY 4 read-only tools backed by the loopback Houdini
+- Strictly exposes ONLY 5 read-only tools backed by the loopback Houdini
   read-only bridge at 127.0.0.1:<port>.
 """
 
@@ -43,6 +43,19 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Read-only health check for the local SideFX Houdini bridge. "
             "Returns Houdini version, UI availability, and read-only status."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "annotations": dict(_READONLY_ANNOTATIONS),
+    },
+    {
+        "name": "houdini_heartbeat",
+        "description": (
+            "Ultra-lightweight read-only heartbeat returning scene_rev, active NetworkEditor pwd, "
+            "selected node paths, and SceneViewer current state."
         ),
         "inputSchema": {
             "type": "object",
@@ -193,6 +206,8 @@ class HoudiniReadOnlyMcpServer:
     def _execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "houdini_health":
             data = self._call_bridge("GET", "/health")
+        elif name == "houdini_heartbeat":
+            data = self._call_bridge("POST", "/heartbeat", {})
         elif name == "houdini_get_step_snapshot":
             payload: dict[str, Any] = {}
             if "focus_node_types" in arguments and arguments["focus_node_types"] is not None:

@@ -4,6 +4,7 @@ Security boundaries:
 - Loopback only (127.0.0.1).
 - Strict endpoint & parameter whitelist:
     GET  /health
+    POST /heartbeat
     POST /snapshot
     POST /parm_folder_state
     POST /ui_anchors
@@ -40,6 +41,24 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _SNAPSHOT_ALLOWED_KEYS = frozenset({"focus_node_types", "focus_parms", "max_nodes"})
 _PARM_STATE_ALLOWED_KEYS = frozenset({"parm_name", "node_path", "node_type"})
 _UI_ANCHORS_ALLOWED_KEYS = frozenset({"max_panes"})
+_HEARTBEAT_ALLOWED_KEYS = frozenset()
+_NODE_TYPE_CANONICAL_ALIASES: dict[str, str] = {
+    "transform": "xform",
+    "xform": "xform",
+    "geometry": "geo",
+    "geo": "geo",
+    "attributewrangle": "attribwrangle",
+    "attribute wrangle": "attribwrangle",
+    "attribwrangle": "attribwrangle",
+    "copy to points": "copytopoints",
+    "copytopoints": "copytopoints",
+    "poly bevel": "polybevel",
+    "polybevel": "polybevel",
+    "camera": "cam",
+    "cam": "cam",
+    "light": "hlight",
+    "hlight": "hlight",
+}
 _PURE_OBJ_NODE_TYPES = frozenset(
     {
         "geo",
@@ -97,6 +116,183 @@ _server_host: str = DEFAULT_BRIDGE_HOST
 _server_port: int = DEFAULT_BRIDGE_PORT
 _hou_headless_lock = threading.RLock()
 _qt_dispatcher: _QtMainThreadDispatcher | None = None
+_rev_lock = threading.Lock()
+_scene_rev: int = 1
+_watched_node_ids: set[int] = set()
+_selection_cb_registered: bool = False
+_last_state_sig: str = ""
+
+
+def _bump_scene_rev(*_args: Any, **_kwargs: Any) -> None:
+    global _scene_rev
+    with _rev_lock:
+        _scene_rev += 1
+
+
+def _canonical_base_type(node_type: str) -> str:
+    base = normalize_base_type(node_type)
+    if not base:
+        return ""
+    if base in _NODE_TYPE_CANONICAL_ALIASES:
+        return _NODE_TYPE_CANONICAL_ALIASES[base]
+    compact = base.replace(" ", "").replace("_", "")
+    return _NODE_TYPE_CANONICAL_ALIASES.get(compact, base)
+
+
+def _node_base_type_matches(actual_type: str, target_type: str) -> bool:
+    a = _canonical_base_type(actual_type)
+    t = _canonical_base_type(target_type)
+    return bool(a and t and a == t)
+
+
+def _get_active_network_editor_tab(hou: Any) -> Any:
+    try:
+        if not hou.isUIAvailable():
+            return None
+        desktop = hou.ui.curDesktop()
+        if desktop is None:
+            return None
+        ne_enum = getattr(getattr(hou, "paneTabType", None), "NetworkEditor", None)
+        tabs = []
+        for t in desktop.paneTabs():
+            try:
+                is_ne = (ne_enum is not None and t.type() == ne_enum) or _folder_type_name(t.type()) == "NetworkEditor"
+            except Exception:
+                is_ne = False
+            if is_ne:
+                tabs.append(t)
+        if not tabs:
+            return None
+        return next((t for t in tabs if hasattr(t, "isCurrentTab") and t.isCurrentTab()), tabs[0])
+    except Exception:
+        return None
+
+
+def _get_network_editor_pwd(hou: Any) -> str:
+    ne = _get_active_network_editor_tab(hou)
+    if ne is None:
+        return ""
+    try:
+        pwd_node = ne.pwd()
+        if pwd_node is not None:
+            return str(sanitize_value(str(pwd_node.path())))
+    except Exception:
+        pass
+    return ""
+
+
+def _ensure_event_watchers(hou: Any, containers: list[Any]) -> None:
+    """Attach lightweight read-only HOM event callbacks to increment `_scene_rev` in sub-ms."""
+    global _selection_cb_registered
+    try:
+        if not _selection_cb_registered and hasattr(hou, "ui") and hasattr(hou.ui, "addSelectionCallback"):
+            try:
+                hou.ui.addSelectionCallback(lambda _sel: _bump_scene_rev())
+                _selection_cb_registered = True
+            except Exception:
+                pass
+
+        ev_enum = getattr(hou, "nodeEventType", None)
+        if ev_enum is None:
+            return
+        parent_events = tuple(
+            e
+            for e in (
+                getattr(ev_enum, "ChildCreated", None),
+                getattr(ev_enum, "ChildDeleted", None),
+                getattr(ev_enum, "ChildSelectionChanged", None),
+            )
+            if e is not None
+        )
+        child_events = tuple(
+            e
+            for e in (
+                getattr(ev_enum, "ParmTupleChanged", None),
+                getattr(ev_enum, "InputRewired", None),
+                getattr(ev_enum, "FlagChanged", None),
+            )
+            if e is not None
+        )
+        for container in containers:
+            if container is None:
+                continue
+            try:
+                cid = int(container.sessionId()) if hasattr(container, "sessionId") else id(container)
+                if parent_events and cid not in _watched_node_ids:
+                    container.addEventCallback(parent_events, _bump_scene_rev)
+                    _watched_node_ids.add(cid)
+                for child in list(container.children())[:60]:
+                    chid = int(child.sessionId()) if hasattr(child, "sessionId") else id(child)
+                    if child_events and chid not in _watched_node_ids:
+                        child.addEventCallback(child_events, _bump_scene_rev)
+                        _watched_node_ids.add(chid)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _collect_heartbeat_impl() -> dict[str, Any]:
+    """Ultra-lightweight read-only heartbeat returning scene_rev, pwd, selection, and viewer state."""
+    global _last_state_sig, _scene_rev
+    hou = _import_hou()
+
+    try:
+        selected = list(hou.selectedNodes())
+    except Exception:
+        selected = []
+    selected_paths = [str(sanitize_value(n.path())) for n in selected[:20]]
+
+    pwd_str = _get_network_editor_pwd(hou)
+    pwd_node = hou.node(pwd_str) if pwd_str else None
+    obj_node = hou.node("/obj")
+    watch_list = [x for x in (obj_node, pwd_node) if x is not None]
+    if selected and selected[0].parent() is not None:
+        watch_list.append(selected[0].parent())
+    _ensure_event_watchers(hou, watch_list)
+
+    viewer_state = ""
+    try:
+        if hou.isUIAvailable():
+            desktop = hou.ui.curDesktop()
+            sv_enum = getattr(getattr(hou, "paneTabType", None), "SceneViewer", None)
+            if desktop is not None:
+                for tab in desktop.paneTabs():
+                    is_sv = (sv_enum is not None and tab.type() == sv_enum) or _folder_type_name(tab.type()) == "SceneViewer"
+                    if is_sv:
+                        if hasattr(tab, "currentState"):
+                            viewer_state = str(sanitize_value(str(tab.currentState())))
+                        if hasattr(tab, "isCurrentTab") and tab.isCurrentTab():
+                            break
+    except Exception:
+        viewer_state = ""
+
+    # Lightweight structural digest catches edge cases where HOM had no callback yet (e.g. entering empty container)
+    child_sig: list[str] = []
+    probe_net = pwd_node or (selected[0].parent() if selected else obj_node)
+    if probe_net is not None:
+        try:
+            for ch in list(probe_net.children())[:60]:
+                disp = "D" if _safe_flag(ch, "isDisplayFlagSet") else ""
+                ins = len(ch.inputConnections() or ())
+                child_sig.append(f"{ch.name()}:{disp}:{ins}")
+        except Exception:
+            pass
+    sig = f"{pwd_str}|{'/'.join(selected_paths)}|{viewer_state}|{','.join(child_sig)}"
+    with _rev_lock:
+        if _last_state_sig and sig != _last_state_sig:
+            _scene_rev += 1
+        _last_state_sig = sig
+        rev = _scene_rev
+
+    return {
+        "ok": True,
+        "timestamp": time.time(),
+        "scene_rev": rev,
+        "pwd": pwd_str or (str(sanitize_value(probe_net.path())) if probe_net is not None else "/obj"),
+        "selected_paths": selected_paths,
+        "viewer_state": viewer_state,
+    }
 
 
 def get_bridge_port(port: int | None = None) -> int:
@@ -862,10 +1058,11 @@ def _collect_node_parms(
 
 
 def _resolve_target_network(hou: Any, selected: list[Any], focus_base_types: set[str]) -> Any:
-    """Pick target network: OBJ-only focus -> /obj > selected node's parent > first non-empty geo under /obj > /obj."""
-    has_pure_obj = any(t in _PURE_OBJ_NODE_TYPES for t in focus_base_types)
-    has_non_obj = any(t not in _OBJ_COMPATIBLE_TYPES for t in focus_base_types)
-    wants_obj_level = bool(focus_base_types) and has_pure_obj and not has_non_obj
+    """Pick target network: OBJ-only focus -> /obj > selected node's parent > active NetworkEditor pwd > first non-empty geo > /obj."""
+    canon_focus = {_canonical_base_type(t) for t in focus_base_types if t}
+    has_pure_obj = any(t in _PURE_OBJ_NODE_TYPES for t in canon_focus)
+    has_non_obj = any(t not in _OBJ_COMPATIBLE_TYPES for t in canon_focus)
+    wants_obj_level = bool(canon_focus) and has_pure_obj and not has_non_obj
 
     if wants_obj_level:
         obj = hou.node("/obj")
@@ -877,12 +1074,18 @@ def _resolve_target_network(hou: Any, selected: list[Any], focus_base_types: set
         if parent is not None:
             return parent
 
+    ne_pwd = _get_network_editor_pwd(hou)
+    if ne_pwd:
+        ne_node = hou.node(ne_pwd)
+        if ne_node is not None and ne_pwd != "/obj":
+            return ne_node
+
     obj = hou.node("/obj")
     if obj is not None:
         non_empty_geos: list[Any] = []
         try:
             for child in obj.children():
-                if normalize_base_type(child.type().name()) == "geo":
+                if _node_base_type_matches(child.type().name(), "geo"):
                     try:
                         if len(child.children()) > 0:
                             non_empty_geos.append(child)
@@ -892,10 +1095,10 @@ def _resolve_target_network(hou: Any, selected: list[Any], focus_base_types: set
             pass
 
         if non_empty_geos:
-            if focus_base_types:
+            if canon_focus:
                 for geo in non_empty_geos:
                     try:
-                        if any(normalize_base_type(c.type().name()) in focus_base_types for c in geo.children()):
+                        if any(_canonical_base_type(c.type().name()) in canon_focus for c in geo.children()):
                             return geo
                     except Exception:
                         pass
@@ -1069,13 +1272,19 @@ def _collect_snapshot_impl(
         version = "unknown"
 
     parm_rect_logical, parm_rect_physical, dpi_scale = _get_parm_pane_rects(hou)
+    ne_pwd = _get_network_editor_pwd(hou)
+    _ensure_event_watchers(hou, [x for x in (hou.node("/obj"), target_net) if x is not None])
+    with _rev_lock:
+        cur_rev = _scene_rev
 
     return {
         "ok": True,
         "timestamp": time.time(),
+        "scene_rev": cur_rev,
         "software": "houdini",
         "version": version,
         "network_path": network_path,
+        "network_editor_pwd": ne_pwd or network_path,
         "network_category": network_category,
         "selected_nodes": selected_summary,
         "nodes": nodes_out,
@@ -1133,13 +1342,13 @@ def _resolve_node_for_parm(
 
     if target_base:
         for node in selected:
-            if normalize_base_type(node.type().name()) == target_base:
+            if _node_base_type_matches(node.type().name(), target_base):
                 return node
         target_net = _resolve_target_network(hou, selected, {target_base})
         if target_net is not None:
             try:
                 for child in target_net.children():
-                    if normalize_base_type(child.type().name()) == target_base:
+                    if _node_base_type_matches(child.type().name(), target_base):
                         return child
             except Exception:
                 pass
@@ -1150,7 +1359,7 @@ def _resolve_node_for_parm(
                 for idx, sub in enumerate(obj.allSubChildren()):
                     if idx >= 500:
                         break
-                    if normalize_base_type(sub.type().name()) == target_base:
+                    if _node_base_type_matches(sub.type().name(), target_base):
                         return sub
             except Exception:
                 pass
@@ -1292,6 +1501,14 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
         "right_stow_rect_physical": None,
     }
 
+    empty_network_editor: dict[str, Any] = {
+        "present": False,
+        "pwd": "",
+        "pane_rect_physical": None,
+        "canvas_rect_physical": None,
+        "nodes": [],
+    }
+
     if not ui_avail:
         return {
             "ok": True,
@@ -1303,6 +1520,7 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
             "main_window_rect_physical": None,
             "panes": [],
             "scene_viewer": empty_scene_viewer,
+            "network_editor": empty_network_editor,
         }
 
     geom_ctx = _get_ui_geometry_context(hou)
@@ -1326,6 +1544,8 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
     panes_out: list[dict[str, Any]] = []
     sv_tab: Any = None
     sv_rect_phys: list[int] | None = None
+    ne_tab: Any = None
+    ne_rect_phys: list[int] | None = None
 
     raw_tabs: list[Any] = []
     if desktop is not None:
@@ -1335,6 +1555,7 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
             raw_tabs = []
 
     sv_enum = getattr(getattr(hou, "paneTabType", None), "SceneViewer", None)
+    ne_enum = getattr(getattr(hou, "paneTabType", None), "NetworkEditor", None)
 
     for tab in raw_tabs:
         try:
@@ -1388,6 +1609,11 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
         if is_sv and (sv_tab is None or is_current):
             sv_tab = tab
             sv_rect_phys = rect_physical
+
+        is_ne = (ne_enum is not None and tab_type_obj == ne_enum) or tab_type == "NetworkEditor"
+        if is_ne and (ne_tab is None or is_current):
+            ne_tab = tab
+            ne_rect_phys = rect_physical
 
     scene_viewer_out = dict(empty_scene_viewer)
     if sv_tab is not None:
@@ -1462,6 +1688,8 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
             "right_stow_rect_physical": right_stow_rect,
         }
 
+    network_editor_out = _collect_network_editor_anchors(ne_tab, ne_rect_phys, dpi_scale)
+
     return {
         "ok": True,
         "software": "houdini",
@@ -1472,11 +1700,153 @@ def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, An
         "main_window_rect_physical": main_win_rect_phys,
         "panes": panes_out,
         "scene_viewer": scene_viewer_out,
+        "network_editor": network_editor_out,
+    }
+
+
+def _collect_network_editor_anchors(
+    ne_tab: Any,
+    ne_rect_phys: list[int] | None,
+    dpi_scale: float,
+) -> dict[str, Any]:
+    """Compute physical screen coordinates for visible NetworkEditor nodes, display flags, and ports.
+
+    Uses empirically verified Houdini 22 HOM `NetworkEditor.posToScreen()` + `screenBounds()`.
+    Strictly clips against the inner canvas rect so off-canvas nodes NEVER draw over top menus.
+    """
+    empty: dict[str, Any] = {
+        "present": False,
+        "pwd": "",
+        "pane_rect_physical": ne_rect_phys,
+        "canvas_rect_physical": None,
+        "nodes": [],
+    }
+    if ne_tab is None or ne_rect_phys is None or len(ne_rect_phys) != 4:
+        return empty
+
+    pwd_node: Any = None
+    pwd_str = ""
+    try:
+        pwd_node = ne_tab.pwd()
+        if pwd_node is not None:
+            pwd_str = str(sanitize_value(str(pwd_node.path())))
+    except Exception:
+        pwd_node = None
+
+    px1, py1, px2, py2 = (int(v) for v in ne_rect_phys)
+    pane_w = max(1, px2 - px1)
+    pane_h = max(1, py2 - py1)
+
+    # Estimate inner canvas rect from screenBounds() (canvas sits at bottom of pane, below path/menu bar)
+    sb_w = float(pane_w)
+    sb_h = float(pane_h)
+    try:
+        sb = ne_tab.screenBounds()
+        if sb is not None:
+            sb_size = sb.size()
+            if sb_size is not None and float(sb_size.x()) > 20 and float(sb_size.y()) > 20:
+                sb_w = float(sb_size.x())
+                sb_h = float(sb_size.y())
+    except Exception:
+        pass
+
+    scale_x = pane_w / sb_w if sb_w > 1 else 1.0
+    # When Qt already returns physical pixels (H22 @ 150% DPI), sb_w ~= pane_w so scale_x ~= 1.0.
+    # Avoid blind DPI multiplication; align canvas bottom to pane bottom (py2) with header offset.
+    if abs(scale_x - 1.0) <= 0.12:
+        sx = 1.0
+        sy = 1.0
+    else:
+        sx = scale_x
+        sy = scale_x
+
+    canvas_h_px = min(pane_h, int(round(sb_h * sy)))
+    canvas_top = max(py1, py2 - canvas_h_px)
+    canvas_rect = [px1, canvas_top, px2, py2]
+
+    nodes_out: list[dict[str, Any]] = []
+    if pwd_node is not None and hasattr(ne_tab, "posToScreen"):
+        try:
+            children = list(pwd_node.children())[:80]
+        except Exception:
+            children = []
+        for child in children:
+            try:
+                pos = child.position()
+                size = child.size()
+                bl = ne_tab.posToScreen(pos)
+                tr = ne_tab.posToScreen(pos + size)
+                nx1 = int(round(px1 + float(bl.x()) * sx))
+                nx2 = int(round(px1 + float(tr.x()) * sx))
+                ny1 = int(round(py2 - float(tr.y()) * sy))
+                ny2 = int(round(py2 - float(bl.y()) * sy))
+                if nx2 < nx1:
+                    nx1, nx2 = nx2, nx1
+                if ny2 < ny1:
+                    ny1, ny2 = ny2, ny1
+                nw = max(4, nx2 - nx1)
+                nh = max(4, ny2 - ny1)
+
+                # Strict inner-canvas visibility check (guard against drawing onto menu/param bars!)
+                in_canvas = (
+                    nx1 >= canvas_rect[0] - 4
+                    and nx2 <= canvas_rect[2] + 4
+                    and ny1 >= canvas_rect[1] + 4
+                    and ny2 <= canvas_rect[3] - 4
+                )
+
+                # Blue Display Flag sits on right 78%-100% strip of SOP/OBJ node rectangle
+                df_x1 = nx1 + int(round(nw * 0.78))
+                display_flag_rect = [df_x1, ny1, nx2, ny2]
+
+                # Input/output connection dots sit just above top edge / below bottom edge
+                dot_r = max(6, int(round(min(nw, nh) * 0.32)))
+                mid_x = (nx1 + nx2) // 2
+                try:
+                    n_inputs = max(1, min(4, int(child.type().maxNumInputs() or 1)))
+                except Exception:
+                    n_inputs = 1
+                input_rects: list[list[int]] = []
+                for inp_i in range(n_inputs):
+                    if n_inputs == 1:
+                        ix = mid_x
+                    else:
+                        frac = (inp_i + 1) / float(n_inputs + 1)
+                        ix = nx1 + int(round(nw * frac))
+                    input_rects.append([ix - dot_r, ny1 - dot_r * 2, ix + dot_r, ny1 + 2])
+                output_rects = [[mid_x - dot_r, ny2 - 2, mid_x + dot_r, ny2 + dot_r * 2]]
+
+                ntype = str(child.type().name())
+                nodes_out.append(
+                    {
+                        "name": str(sanitize_value(child.name())),
+                        "path": str(sanitize_value(child.path())),
+                        "type": ntype,
+                        "base_type": normalize_base_type(ntype),
+                        "display_flag": _safe_flag(child, "isDisplayFlagSet"),
+                        "selected": _safe_flag(child, "isSelected"),
+                        "in_canvas": bool(in_canvas),
+                        "rect_physical": [nx1, ny1, nx2, ny2],
+                        "display_flag_rect_physical": display_flag_rect,
+                        "input_port_rects_physical": input_rects,
+                        "output_port_rects_physical": output_rects,
+                    }
+                )
+            except Exception:
+                continue
+
+    return {
+        "present": True,
+        "pwd": pwd_str,
+        "pane_rect_physical": ne_rect_phys,
+        "canvas_rect_physical": canvas_rect,
+        "nodes": nodes_out,
     }
 
 
 def _build_handler_class(
     health_fn: Callable[[], dict[str, Any]] | None = None,
+    heartbeat_fn: Callable[[], dict[str, Any]] | None = None,
     snapshot_fn: Callable[[list[str] | None, list[str] | None, int], dict[str, Any]] | None = None,
     parm_state_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
     ui_anchors_fn: Callable[[int], dict[str, Any]] | None = None,
@@ -1484,6 +1854,7 @@ def _build_handler_class(
     """Create a strict read-only HTTP request handler class."""
 
     _health = health_fn or (lambda: _run_in_hou_thread(_collect_health_impl))
+    _heartbeat = heartbeat_fn or (lambda: _run_in_hou_thread(_collect_heartbeat_impl))
     _snapshot = snapshot_fn or (
         lambda focus_types, focus_parms, max_nodes: _run_in_hou_thread(
             lambda: _collect_snapshot_impl(focus_types, focus_parms, max_nodes)
@@ -1555,7 +1926,7 @@ def _build_handler_class(
             # Drain small unread body before Connection: close so Windows loopback doesn't emit TCP RST (WinError 10053)
             self._drain_small_body()
             path = self._clean_path()
-            if path in ("/health", "/snapshot", "/parm_folder_state", "/ui_anchors"):
+            if path in ("/health", "/heartbeat", "/snapshot", "/parm_folder_state", "/ui_anchors"):
                 self._send_json(405, {"ok": False, "error": "method not allowed on read-only endpoint"})
             else:
                 self._send_json(403, {"ok": False, "error": "forbidden: non-whitelist read-only endpoint"})
@@ -1573,13 +1944,28 @@ def _build_handler_class(
 
         def do_POST(self) -> None:  # noqa: N802
             path = self._clean_path()
-            if path not in ("/snapshot", "/parm_folder_state", "/ui_anchors"):
+            if path not in ("/heartbeat", "/snapshot", "/parm_folder_state", "/ui_anchors"):
                 self._reject_disallowed()
                 return
 
             payload, err = self._read_json_body()
             if err is not None or payload is None:
                 self._send_json(400, {"ok": False, "error": err or "bad request"})
+                return
+
+            if path == "/heartbeat":
+                unknown = set(payload.keys()) - _HEARTBEAT_ALLOWED_KEYS
+                if unknown:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"disallowed parameters: {sorted(unknown)}"},
+                    )
+                    return
+                try:
+                    data = _heartbeat()
+                    self._send_json(200, data)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(sanitize_value(str(exc)))})
                 return
 
             if path == "/snapshot":
@@ -1693,6 +2079,7 @@ def start_readonly_bridge(
     port: int | None = None,
     *,
     _health_fn: Callable[[], dict[str, Any]] | None = None,
+    _heartbeat_fn: Callable[[], dict[str, Any]] | None = None,
     _snapshot_fn: Callable[[list[str] | None, list[str] | None, int], dict[str, Any]] | None = None,
     _parm_state_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
     _ui_anchors_fn: Callable[[int], dict[str, Any]] | None = None,
@@ -1728,6 +2115,7 @@ def start_readonly_bridge(
 
         handler_cls = _build_handler_class(
             health_fn=_health_fn,
+            heartbeat_fn=_heartbeat_fn,
             snapshot_fn=_snapshot_fn,
             parm_state_fn=_parm_state_fn,
             ui_anchors_fn=_ui_anchors_fn,

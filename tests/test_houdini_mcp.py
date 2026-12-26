@@ -276,10 +276,21 @@ class TestBridgeSecurityAndMcpWithMockBridge(unittest.TestCase):
                 },
             }
 
+        def fake_heartbeat() -> dict[str, Any]:
+            return {
+                "ok": True,
+                "timestamp": 1700000001.0,
+                "scene_rev": 7,
+                "pwd": "/obj/geo1",
+                "selected_paths": ["/obj/geo1/polybevel1"],
+                "viewer_state": "objview",
+            }
+
         info = start_readonly_bridge(
             host="127.0.0.1",
             port=0,
             _health_fn=fake_health,
+            _heartbeat_fn=fake_heartbeat,
             _snapshot_fn=fake_snapshot,
             _parm_state_fn=fake_parm_state,
             _ui_anchors_fn=fake_ui_anchors,
@@ -342,6 +353,7 @@ class TestBridgeSecurityAndMcpWithMockBridge(unittest.TestCase):
                 tool_names,
                 {
                     "houdini_health",
+                    "houdini_heartbeat",
                     "houdini_get_step_snapshot",
                     "houdini_get_parm_folder_state",
                     "houdini_get_ui_anchors",
@@ -361,12 +373,17 @@ class TestBridgeSecurityAndMcpWithMockBridge(unittest.TestCase):
             self.assertFalse(bad_res["ok"])
             self.assertEqual(bad_res.get("rpc_error_code"), -32602)
 
-            # High-level health
+            # High-level health & heartbeat
             self.assertTrue(client.is_available())
             health = client.health()
             self.assertTrue(health["ok"])
             self.assertEqual(health["software"], "houdini")
             self.assertTrue(health["read_only"])
+
+            hb = client.heartbeat()
+            self.assertTrue(hb["ok"])
+            self.assertEqual(hb["scene_rev"], 7)
+            self.assertEqual(hb["pwd"], "/obj/geo1")
 
             # High-level snapshot
             snap = client.get_step_snapshot(
