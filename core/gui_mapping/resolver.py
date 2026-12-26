@@ -818,11 +818,33 @@ def save_manual_calibration(
     return (ox + x1, oy + y1, ox + x2, oy + y2), key
 
 
+def _get_window_dpi_scale(win_hwnd: int = 0) -> float:
+    """Return physical DPI scale factor for a Windows HWND (1.0 for 96 DPI)."""
+    if os.name != "nt":
+        return 1.0
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        dpi = 0
+        if win_hwnd and hasattr(user32, "GetDpiForWindow"):
+            dpi = int(user32.GetDpiForWindow(int(win_hwnd)) or 0)
+        if dpi <= 0 and hasattr(user32, "GetDpiForSystem"):
+            dpi = int(user32.GetDpiForSystem() or 0)
+        if dpi >= 72:
+            return round(max(1.0, min(3.0, dpi / 96.0)), 2)
+    except Exception:
+        pass
+    return 1.0
+
+
 def _resolve_toolbar_strip_rect(
     spec: TargetSpec,
     profile: dict[str, Any] | None,
     win_rect: tuple[int, int, int, int],
     ui_anchors: dict[str, Any] | None,
+    *,
+    dpi_scale: float = 1.0,
 ) -> tuple[tuple[int, int, int, int] | None, str, tuple[int, int, int, int] | None]:
     """Return (strip_rect_phys, visibility_state, expand_rect_phys).
 
@@ -860,6 +882,17 @@ def _resolve_toolbar_strip_rect(
         ry1 = int(round(wy1 + float(roi_norm[1]) * wh))
         rx2 = int(round(wx1 + float(roi_norm[2]) * ww))
         ry2 = int(round(wy1 + float(roi_norm[3]) * wh))
+
+        # Single-column vertical toolbars have a near-constant physical pixel width (~44-52px * DPI).
+        # On 2K/4K/ultrawide monitors, percentage width leaks 3D viewport background into the strip
+        # and breaks slot segmentation; clamp to physical toolbar width when bridge anchors are absent.
+        scale = max(1.0, float(dpi_scale or 1.0))
+        max_vbar_w = int(round(52 * scale))
+        if region == "scene_left_toolbar":
+            rx2 = min(rx2, rx1 + max_vbar_w)
+        elif region == "scene_right_display_bar":
+            rx1 = max(rx1, rx2 - max_vbar_w)
+
         if rx2 > rx1 + 12 and ry2 > ry1 + 16:
             return (rx1, ry1, rx2, ry2), "visible", None
 
@@ -872,6 +905,7 @@ def resolve_gui_target(
     win_rect: tuple[int, int, int, int],
     *,
     matched_app: bool = True,
+    win_hwnd: int = 0,
     ui_anchors: dict[str, Any] | None = None,
     grab_fn: Callable[[tuple[int, int, int, int]], tuple[np.ndarray, tuple[int, int]]] | None = None,
     allow_model: bool = True,
@@ -904,8 +938,17 @@ def resolve_gui_target(
             shortcut_fallback=spec.shortcut_fallback,
         )
 
+    raw_dpi = (ui_anchors or {}).get("dpi_scale") if isinstance(ui_anchors, dict) else None
+    dpi_scale = float(raw_dpi) if raw_dpi else _get_window_dpi_scale(win_hwnd)
+
     # Check native pane visibility / toolbar strip rect
-    strip_rect, vis_state, expand_rect = _resolve_toolbar_strip_rect(spec, profile, win_rect, ui_anchors)
+    strip_rect, vis_state, expand_rect = _resolve_toolbar_strip_rect(
+        spec,
+        profile,
+        win_rect,
+        ui_anchors,
+        dpi_scale=dpi_scale,
+    )
     if vis_state == "collapsed":
         return GuiLocateOutcome(
             state="expand_parent",
@@ -936,7 +979,6 @@ def resolve_gui_target(
 
     app_ver = str((ui_anchors or {}).get("version") or (profile or {}).get("version") or "unknown")
     desktop_name = str((ui_anchors or {}).get("desktop_name") or "default")
-    dpi_scale = float((ui_anchors or {}).get("dpi_scale") or 1.0)
     sig = LayoutSignature(
         profile_id=pid,
         app_version=app_ver,

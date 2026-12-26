@@ -30,7 +30,7 @@
   ],
   "panel_rois": {
     "scene_view": [0.0, 0.08, 0.56, 0.90],
-    "scene_left_toolbar": [0.0, 0.12, 0.045, 0.88],
+    "scene_left_toolbar": [0.0, 0.12, 0.025, 0.88],
     "scene_right_display_bar": [0.52, 0.12, 0.56, 0.88],
     "scene_top_bar": [0.0, 0.08, 0.56, 0.13],
     "shelf_bar": [0.0, 0.025, 1.0, 0.085],

@@ -529,6 +529,68 @@ class TestWorkbenchApi(unittest.TestCase):
                     f"node --check failed for {js_file.name}: {proc.stderr}",
                 )
 
+    def test_single_instance_window_filter_ignores_shell_tab_proxy(self) -> None:
+        title = "Wisp · 教程备课工作台"
+        # Windows 11 Explorer/Edge Alt+Tab proxy window must never block Wisp launch
+        self.assertFalse(
+            app_mod._is_wisp_window_candidate(
+                title=title,
+                window_title=title,
+                class_name="Windows.Internal.Shell.TabProxyWindow",
+                pid=34540,
+                current_pid=99999,
+                process_name="explorer.exe",
+                own_process_only=False,
+            )
+        )
+        # Browser window with the same page title must also be ignored
+        self.assertFalse(
+            app_mod._is_wisp_window_candidate(
+                title=title,
+                window_title=title,
+                class_name="Chrome_WidgetWin_1",
+                pid=22222,
+                current_pid=99999,
+                process_name="msedge.exe",
+                own_process_only=False,
+            )
+        )
+        # Real existing Wisp pythonw instance should be focused
+        self.assertTrue(
+            app_mod._is_wisp_window_candidate(
+                title=title,
+                window_title=title,
+                class_name="WindowsForms10.Window.8.app.0.141b42a_r8_ad1",
+                pid=12345,
+                current_pid=99999,
+                process_name="pythonw.exe",
+                own_process_only=False,
+            )
+        )
+        # Chrome styling should strictly target our own process HWND
+        self.assertTrue(
+            app_mod._is_wisp_window_candidate(
+                title=title,
+                window_title=title,
+                class_name="WindowsForms10.Window.8.app.0.141b42a_r8_ad1",
+                pid=99999,
+                current_pid=99999,
+                process_name="",
+                own_process_only=True,
+            )
+        )
+        self.assertFalse(
+            app_mod._is_wisp_window_candidate(
+                title=title,
+                window_title=title,
+                class_name="WindowsForms10.Window.8.app.0.141b42a_r8_ad1",
+                pid=12345,
+                current_pid=99999,
+                process_name="pythonw.exe",
+                own_process_only=True,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

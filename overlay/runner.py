@@ -769,7 +769,7 @@ class WispOverlayController:
             return
 
         if act in ("ocr_text", "icon"):
-            self._run_async_locate(seq, step, win.rect, win.matched_app)
+            self._run_async_locate(seq, step, win.rect, win.matched_app, win_hwnd=win.hwnd)
             return
 
         # hint / fallback
@@ -859,38 +859,54 @@ class WispOverlayController:
         def _worker() -> None:
             hit = None
             gui_outcome = None
+            worker_error: str | None = None
             ui_path = _get_step_ui_path(step)
-            spec = resolve_target_spec(step, self.profile)
+            try:
+                spec = resolve_target_spec(step, self.profile)
 
-            # Icon steps & recognized cartridge toolbar targets go strictly through built-in GUI mapping
-            # (NEVER blindly fall through icon targets to full-window Chinese OCR!)
-            use_gui_mapper = (step.action_type == "icon") or (
-                spec.matched_from_profile and bool(spec.toolbar_region)
-            )
-            if use_gui_mapper:
-                ui_anchors = self._query_houdini_ui_anchors()
-                gui_outcome = resolve_gui_target(
-                    step,
-                    self.profile,
-                    win_rect,
-                    matched_app=matched_app,
-                    ui_anchors=ui_anchors,
-                    grab_fn=lambda r: _grab_region_bgr(r, exclude_rects=exclude_rects),
-                    allow_model=True,
+                # Icon steps & recognized cartridge toolbar targets go strictly through built-in GUI mapping
+                # (NEVER blindly fall through icon targets to full-window Chinese OCR!)
+                use_gui_mapper = (step.action_type == "icon") or (
+                    spec.matched_from_profile and bool(spec.toolbar_region)
                 )
-            elif ui_path:
-                folder_chain, explicit_roi = self._query_houdini_folder_state(step, ui_path)
-                hit = locate_progressive_target(
-                    ui_path=ui_path,
-                    panel_hint=step.panel,
-                    profile=self.profile,
-                    win_rect=win_rect,
-                    explicit_roi=explicit_roi,
-                    folder_chain=folder_chain,
-                )
+                if use_gui_mapper:
+                    ui_anchors = self._query_houdini_ui_anchors()
+                    gui_outcome = resolve_gui_target(
+                        step,
+                        self.profile,
+                        win_rect,
+                        matched_app=matched_app,
+                        win_hwnd=win_hwnd,
+                        ui_anchors=ui_anchors,
+                        grab_fn=lambda r: _grab_region_bgr(r, exclude_rects=exclude_rects),
+                        allow_model=True,
+                    )
+                elif ui_path:
+                    folder_chain, explicit_roi = self._query_houdini_folder_state(step, ui_path)
+                    hit = locate_progressive_target(
+                        ui_path=ui_path,
+                        panel_hint=step.panel,
+                        profile=self.profile,
+                        win_rect=win_rect,
+                        explicit_roi=explicit_roi,
+                        folder_chain=folder_chain,
+                    )
+            except Exception as exc:
+                worker_error = str(exc)
 
             def _apply() -> None:
                 if self._shutting_down or seq != self._locate_seq:
+                    return
+
+                if worker_error is not None:
+                    self._verified_target = None
+                    self.canvas.set_highlight(None)
+                    self._set_locate_feedback(
+                        "not_visible",
+                        f"◎ 定位过程出现异常：{worker_error[:90]}（可重试或手动标位置）",
+                        show_manual_mark=matched_app,
+                        color="#E5A93C",
+                    )
                     return
 
                 if gui_outcome is not None:

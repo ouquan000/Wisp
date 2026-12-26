@@ -432,6 +432,45 @@ class TestWorkbenchAndHudPrefs(unittest.TestCase):
             self.assertGreaterEqual(cx, 0)
             self.assertGreaterEqual(cy, 0)
 
+    def test_3_unbridged_vertical_toolbar_width_clamped_on_2k_and_4k(self) -> None:
+        from core.gui_mapping.resolver import _resolve_toolbar_strip_rect, resolve_target_spec
+
+        profile = load_profile("houdini")
+        step = GuideStep(
+            index=12,
+            title="切换到变换手柄工具",
+            action_type="icon",
+            target="变换手柄工具",
+            panel="scene_view",
+            instruction="点击左侧变换手柄图标",
+        )
+        spec = resolve_target_spec(step, profile)
+        # 2560x1440 at 100% DPI without read-only bridge: must stay <= 52px wide
+        rect_2k, vis_2k, _ = _resolve_toolbar_strip_rect(
+            spec,
+            profile,
+            (0, 0, 2560, 1440),
+            ui_anchors=None,
+            dpi_scale=1.0,
+        )
+        self.assertEqual(vis_2k, "visible")
+        self.assertIsNotNone(rect_2k)
+        self.assertLessEqual(rect_2k[2] - rect_2k[0], 52)
+        self.assertGreaterEqual(rect_2k[2] - rect_2k[0], 40)
+
+        # 3840x2160 at 150% DPI without read-only bridge: scaled physical cap <= 78px
+        rect_4k, vis_4k, _ = _resolve_toolbar_strip_rect(
+            spec,
+            profile,
+            (0, 0, 3840, 2160),
+            ui_anchors=None,
+            dpi_scale=1.5,
+        )
+        self.assertEqual(vis_4k, "visible")
+        self.assertIsNotNone(rect_4k)
+        self.assertLessEqual(rect_4k[2] - rect_4k[0], 78)
+        self.assertGreaterEqual(rect_4k[2] - rect_4k[0], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

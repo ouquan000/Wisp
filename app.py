@@ -534,13 +534,130 @@ def _ensure_stdio() -> None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
+_IGNORED_WINDOW_CLASS_PREFIXES = (
+    "windows.internal.shell.",
+    "chrome_widgetwin_",
+    "mozillawindowclass",
+    "applicationframewindow",
+)
+
+
+def _get_process_image_name(pid: int) -> str:
+    """Return lowercase executable basename for a Windows PID, or empty string."""
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return ""
+            return Path(buf.value).name.lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _is_wisp_window_candidate(
+    *,
+    title: str,
+    window_title: str,
+    class_name: str,
+    pid: int,
+    current_pid: int,
+    process_name: str,
+    own_process_only: bool,
+) -> bool:
+    """Validate that a matched HWND actually belongs to Wisp instead of shell/browser proxies."""
+    if title != window_title:
+        return False
+    cls_lower = (class_name or "").strip().lower()
+    if any(cls_lower.startswith(prefix) for prefix in _IGNORED_WINDOW_CLASS_PREFIXES):
+        return False
+    if pid <= 0:
+        return False
+    if own_process_only:
+        return pid == current_pid
+    if pid == current_pid:
+        return False
+    exe_lower = (process_name or "").strip().lower()
+    allowed_exes = {"python.exe", "pythonw.exe", Path(sys.executable).name.lower()}
+    return exe_lower in allowed_exes
+
+
+def _find_wisp_window(window_title: str, *, own_process_only: bool = False) -> int:
+    """Find a real Wisp desktop window HWND, ignoring browser/shell tab proxy windows."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        current_pid = os.getpid()
+        found_hwnd = 0
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            nonlocal found_hwnd
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            if title_buf.value != window_title:
+                return True
+
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 256)
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            proc_name = "" if own_process_only else _get_process_image_name(int(pid.value))
+            if _is_wisp_window_candidate(
+                title=title_buf.value,
+                window_title=window_title,
+                class_name=cls_buf.value,
+                pid=int(pid.value),
+                current_pid=current_pid,
+                process_name=proc_name,
+                own_process_only=own_process_only,
+            ):
+                found_hwnd = int(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        return found_hwnd
+    except Exception:
+        return 0
+
+
 def _focus_existing_window(window_title: str) -> bool:
     """If Wisp is already running, restore and bring its window to front."""
     if sys.platform != "win32":
         return False
     try:
         user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, window_title)
+        hwnd = _find_wisp_window(window_title, own_process_only=False)
         if not hwnd:
             return False
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -558,7 +675,7 @@ def _apply_windows_chrome(window_title: str) -> None:
     try:
         user32 = ctypes.windll.user32
         dwmapi = ctypes.windll.dwmapi
-        hwnd = user32.FindWindowW(None, window_title)
+        hwnd = _find_wisp_window(window_title, own_process_only=True)
         if not hwnd:
             return
         if not user32.IsWindowVisible(hwnd):
