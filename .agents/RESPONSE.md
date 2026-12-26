@@ -1,5 +1,115 @@
 # Neon 回信
 
+## 014-B · 已知缺陷修复与连续跟练样板交付（待明日用户实机验收）
+
+> **边界与合规声明**：
+> - 全部开发与实机检查均在基于最新 `origin/main`（`ec3f945`）建立的**独立隔离 worktree 与开发分支 `feat/014-b-bugfix-walkthrough`** 完成；**未触碰原工作区 `main`（`0710d7b`）及其中 7 个本地未提交热修，未合并到 `main`，未打标签，未强推**。
+> - 保持零侵入 Houdini 连桥策略（子进程临时 `HOUDINI_PATH` 注入 `123.py`）；未安装用户级连接器，未改动 Houdini 全局配置、WB 网关或 Wisp 永久模型设置；报告不含任何 API Key/Token、私密路径、私人工程或截图文件。
+> - **验收边界**：以下仅构成自动化回归与开发代理隔离桌面实机验证，**不宣称“产品验收通过”**；真实连续体验留待用户明天亲自上手验收定夺。
+
+---
+
+### 一、Git 状态、拆分提交、回滚方式与 7 个本地热修处置 `[实测]`
+
+- **原本地基线保护核验**：
+  - 原工作区 `main`：`0710d7bcedea4808e133dc59d4c86fa43efa8ad8`（全程零修改，7 个本地未提交文件原样保留）；
+  - 本地保护标签 `pre-014a-20261227-0136` → `0710d7b`（已核验存在）；
+  - 本地快照分支 `backup/local-pre-014a-20261227-0136` → `e4fb5d42c1fafeaa4097f03968e1295ed61ddd6a`（已核验存在，与原工作区 7 文件 `git diff` 为 `0` 字节，100% 一致；随时可用 `git checkout backup/local-pre-014a-20261227-0136 -- <file>` 恢复）；
+  - 远端检查点 `origin/checkpoint/pre-014b` → `9127a09c330e3a73a3f01be6dc0d1a86839908ba`；远端 `origin/main` → `ec3f945e9623f94df42c1570f1581e47ceb7c7f9`。
+- **7 个本地热修复逐项审阅与处置（全部审阅安全并独立合入首提交 `7ed1120`）**：
+  1. `app.py`：Win11 `TabProxyWindow` / 浏览器同标题代理窗单实例过滤 → **已并入 `7ed1120`**；
+  2. `core/gui_mapping/resolver.py`：无桥 2K/4K 屏竖条物理宽上限钳位 → **已并入 `7ed1120`**；
+  3. `overlay/hud_card.py`：补全 `target_locked` / `target_not_visible` 状态样式 → **已并入 `7ed1120`**；
+  4. `overlay/runner.py`：透传 `win_hwnd` 并为定位后台线程加异常兜底 → **已并入 `7ed1120`**；
+  5. `profiles/houdini.json`：`scene_left_toolbar` 默认占比调整为 `0.025` → **已并入 `7ed1120`**；
+  6. `tests/test_013_gui_mapping_and_ui.py`：2K/4K 无桥竖条宽度钳位回归单测 → **已并入 `7ed1120`**；
+  7. `tests/test_workbench_api.py`：Win11 壳层代理窗单实例过滤回归单测 → **已并入 `7ed1120`**。
+- **014-B 开发分支 `feat/014-b-bugfix-walkthrough` 拆分提交清单（基线 `ec3f945`）**：
+  1. `7ed1120` — `fix(014-b): absorb verified 013 local hotfixes (7 files from e4fb5d4)`
+  2. `419a435` — `fix(014-b): harden step checker, bridge heartbeat/HOM anchors, and hotkey gating`
+  3. `2597691` — `fix(014-b): enforce 3-tier GUI locator routing, tutorial sanitization, and concise feedback`
+  4. `6bc92de` — `feat(014-b): add in-practice contextual tutor Q&A drawer with recoverable focus`
+  5. `6f63341` — `fix(014-b): refine axis/uniformscale aliases and shelf icon box height from live E2E`
+  6. *(本回信提交)* — `docs(014-b): add 014-B bugfix, walkthrough sample, and Houdini 22 E2E handoff to RESPONSE.md`
+- **回滚办法**：
+  - 整分支放弃：保持在原 `main`（`0710d7b`）或删除隔离 worktree 即可，原工作区零改动；
+  - 按提交回滚：在开发分支执行 `git revert <sha>`（如回退问答抽屉则 `git revert 6bc92de`，回退回基线 `ec3f945` 或 `7ed1120` 均清晰无交叉）。
+
+---
+
+### 二、6 项优先修复逐项处理结果 `[实测][源码判断]`
+
+| # | 任务单优先项 | 处理结果 | 关键改动文件 |
+|---|---|---|---|
+| **1** | 空证据放行 & 类型/菜单/RGB/别名一致 | **已完成并实测** | `core/step_checker.py`、`bridges/houdini/hou_readonly_bridge.py`：硬禁 `passed_items==[] && issues==[]` 判 `matched`（强制返回 `inconclusive / no_verified_evidence`）；新增 `network_path_contains` 逐段容器路径核验；补齐 `transform/xform`、`geo/geometry`、`Scale/Uniform Scale/uniformscale`、`Scale X/Y/Z`、RGB Tuple 与菜单 token/label 别名；桥接 `/parm_folder_state` 支持节点类型别名；修复 `_sanitize_text` 误杀 Houdini 单行报错句 |
+| **2** | 快捷键拆解、面板门控与状态生效核验 | **已完成并实测** | `overlay/hotkeys.py`、`overlay/locator.py`、`overlay/runner.py`：修复 `parse_hotkey_combo("Space+G")`（`space` 作按住修饰键，单按 `G` 绝不触发，防长按重复与卡键自愈，补齐小键盘 `0x60–0x69`）；新增 `is_cursor_in_expected_panel` 结合光标与桥接面板矩形拦截错面板热键；按键仅作线索，有核验项时延迟 `450ms` 查 Houdini 真实状态，未生效明确提示“尚未生效”绝不判过 |
+| **3** | 切节点刷新、状态更新与负例拦截 | **已完成并实测** | `hou_readonly_bridge.py`、`mcp_server.py`、`mcp_client.py`、`overlay/runner.py`：新增只读端点 `POST /heartbeat` 与只读 MCP 工具 `houdini_heartbeat`（HOM 事件回调递增 `scene_rev` + `pwd` + `selected_paths`）；外部 `0.9s` 纯文本轻量心跳（零截屏/零大模型）在选中节点或容器切换后自动重扫隐藏参数并重查未通过步骤，附 `seq` 竞态防覆盖 |
+| **4** | 样板 GUI 定位缺陷 | **已完成并实测** | `core/gui_mapping/resolver.py`、`overlay/locator.py`、`overlay/runner.py`：严禁 `ocr_text` 进入图标槽位器、禁跨面板子串匹配（消除 `Uniform Scale` 被左栏 `scale_tool` 劫持）；新增 L0 HOM `resolve_houdini_network_target`（像素级锁定节点、蓝灯、输入/输出口 + `in_canvas` 裁切防画出画布外，移出画布返回 `expand_parent` 提示按 `H`）；Shelf 按钮走 1:1 左半区局部 OCR + 上扩 `30*dpi` 包住图标与文字；参数面板命中标签后右扩涵盖输入框，且未选目标节点时先亮节点图父级接力；`hint` 面板步给出桥接可见区域框；`get_wisp_window_rects()` 改严格按本进程 PID 过滤；`relocate_current` 清层后等 `95ms` 防自遮挡 |
+| **5** | 教程表达清洗与极简一句差值 | **已完成并实测** | `core/reviewer.py` 删除 `instruction_append` 正文拼接；`core/planner.py` 升级 Prompt（统一术语表、禁演示后撤销当必做、禁实例名填 `node_type`）并在 `_sanitize_steps` 加入确定性清洗（正则剥离审稿日志、统一术语、自动纠偏实例名如 `sphere_object1→geo`/`transform1→xform`、清除空 `required` 壳）；`core/tutor_advisor.py` 去叠甲，错误反馈优先一句话直给 `当前值 → 目标值`（如 `Scale Y：当前 0.4 → 目标 0.3`） |
+| **6** | 跟练内随时提问入口与可恢复焦点 | **已完成并实测** | 新增 `core/tutor_chat.py`（装配当前步/进度/前后步/脱敏 Houdini 快照/近 5 轮历史，断桥坦白说明）；`overlay/hud_card.py` 新增底栏「💬 问助教」可折叠抽屉（3 个免打字零抢焦点胶囊 + 可聚焦输入框），发送、`Esc`、收起抽屉、窗口销毁四条路径均立即恢复 `WS_EX_NOACTIVATE` 与 `MA_NOACTIVATE` 并把焦点归还给 Houdini，全程不离开跟练窗口 |
+
+---
+
+### 三、连续样板产出与模型调用账本 `[实测]`
+
+- **样板 ID 与选段依据**：`houdini_walkthrough_014b`（仅存隔离工作区本地 `guides/houdini_walkthrough_014b/`，未入 Git）。
+  - 选段为仓库现有公开教程 *Houdini Isn't Scary - Part 1: Basics* (`yt_Tsv8UGqDibc`) 的 **`09:05–13:50`**（`285s` / 4 分 45 秒）连续实操段：跳过开头 9 分钟口头界面介绍与后段第二物体支线，是最短且完整覆盖「创建球体 → 进入 `sphere_object1` → 细分查看 → 创建 Color → 连接 `sphere1→color1` → 切蓝灯 → 添加 Transform 并连线 → 修改 Scale Y 压扁成飞碟 → 随时提问」的代表性连续段。
+- **模型调用记录（严格区分代理外包 vs Wisp 自身模型链路）**：
+
+| 调用主体 | 准确模型 ID | 思考档位 | 用途与脱敏边界 | 结果与耗时 | 费用 |
+|---|---|---|---|---|---|
+| **Magpie 代理外包**（不计作 Wisp 验收） | `wb-panel/cn:kimi-k3.2-flash` | `reasoning_effort="low"`（`completion_thinking_tokens=79`） | 6 项修复边界反例与负例断言复核（仅传抽象设计摘要，零源码/凭据/路径） | HTTP 200，`4.89s`，`1,078 tokens` | `0.18 credit` |
+| **Wisp 自身备课链路**（本机 WB `8788`） | `cn:deepseek-v4.1-flash` | 网关默认（实产 `completion_thinking_tokens=57,668`） | 从 `09:05–13:50` 原片+真实字幕全自动备课（4 段并发 3，未手修步骤） | 4/4 一次过，`91,558 tokens` | `10.44 credit` |
+| **Wisp 自身审稿链路**（本机 WB `8788`） | `cn:kimi-k3.1-pro` | 网关默认（接口未返回 thinking 字段） | 交叉审稿 `houdini_walkthrough_014b`（补漏 3 步、去重 1 步，终稿 13 步；严格未手修，审稿补入的 `#7` 保留 1 处裸英文 `Display Flag`，其余步均统一） | 健康分 `92/100`，`131.95s`，**`0/13` 审稿日志泄漏** | 未知（审稿接口未回传 credit） |
+| **Wisp 自身跟练答疑**（本机 WB `8788`） | `cn:deepseek-v4.1-flash` | 网关默认 | `core/tutor_chat.py` 实机错误态/修正态两次自由提问（零截屏，仅脱敏状态） | 2/2 成功（`2.67s` 144 字 / `3.56s` 114 字），精准随状态改口 | 未知（未回传 credit） |
+
+- **Antigravity 代理配置实况**：主代理与 1 个常驻只读子代理（`Evidence & Progress Indexer`，总数 `1 <= 3`）均运行于高推理档位（子代理 `Model="inherit"`；平台仅提供预设模型档位，无独立自定义思考预算旋钮）。
+
+---
+
+### 四、自动化回归与 Houdini `22.0.368` 桌面实机证据 `[实测]`
+
+1. **自动化回归（含真实 `hython` 集成测试）**：
+   - 执行 `HYTHON_EXE=<Houdini22>/bin/hython.exe python -m unittest discover -s tests -v`：**`Ran 116 tests in 29.722s — OK`**（`0 failed`, `0 skipped`，含新增 `tests/test_014b_bugfixes_and_chat.py` 15 个覆盖全部 6 大修复项与负例的核心用例）。
+2. **Houdini `22.0.368` 隔离桌面实机检查（`2560×1600 @ 150% DPI`，零残留进程）**：
+   - **只读桥与心跳**：无参启动空白 Houdini 22，经真实 `123.py` 自动挂载只读桥；`/heartbeat` 5 轮 P50 **`52.8 ms`**，`scene_rev` 实测从 `1 → 13 → 16` 递增，`pwd` 实时追踪 `/obj → /obj/sphere_object1`。
+   - **5 类核心实机正负例结果**：
+     - **正常连续完成**：建 `sphere_object1` → 进入 `/obj/sphere_object1` → 建 `color1` → 连线 `sphere1→color1` → 切蓝灯 → 建 `transform1` 连线并设 `Scale Y=0.3`，各步核验均准确 `matched`（未手修 `#12` 准确返回 `reasonable_deviation`，不判错）。
+     - **故意未进入容器 & 故意漏接负例**：未双击进入容器时检查报 `missing_param`（`wrong_network_context`）；故意断开 `sphere1→color1` 时检查严格报 **`disconnected`**，均未被放行。
+     - **故意错参数负例**：将 `transform1` 的 `Scale Y` 设为 `0.4`（目标 `0.3`），检查报 `missing_param`，一句话直给 **`Scale Y：当前 0.4 → 目标 0.3`**（无叠甲）；同时实测 `/parm_folder_state("scale", node_type="transform")` 成功解析到 `xform`（`ok=True`）。
+     - **快捷键与面板门控负例**：单按 `G` 不触发 `Space+G`；鼠标位于 `Parameters` 面板时 `is_cursor_in_expected_panel("scene_view")` 返回 `False` 拦截，移回 `Scene View` 返回 `True`；按键触发但 Houdini 状态未生效时延迟 `450ms` 核验后明确拒过并提示“尚未生效”。
+     - **GUI 定位与目检截图验证**：带框实机图人工目检确认——Shelf `Sphere` 按钮（`score=1.0`，微调上扩 `30*dpi` 完整包住圆球+文字且不碰上方页签）、HOM `sphere_object1` 节点框、`color1` 顶部输入口小圆点、`color1` 右侧蓝灯区段、`Uniform Scale` 参数标签+输入框+滑块全部命中；`sphere1` 移出画布顶缘返回 `expand_parent`（提示按 `H`）不画出画布外；`get_wisp_window_rects()` 返回 `0` 不误涂外部含 `Wisp` 窗；连续两次照亮 `Show Handle` 均 `gui_cache` 命中，置信度稳定 **`0.9947 / 0.9947`**（`20.2ms / 7.2ms`），零自涂黑。
+     - **跟练中随时提问实测**：`Scale Y=0.4` 时 Wisp 原生 WB 助教精准指出 `transform1` 需从 `0.4` 改到 `0.3`；改为 `0.3` 后追问立即改口确认已对齐。
+3. **明确未验证项 `[未验证]`**：
+   - 多显示器混合 DPI 跨屏拖动；
+   - Houdini 顶部下拉菜单展开后的二级弹出菜单；
+   - 用户明天在完整桌面交互下的真实连续手感与长时间跟练体验。
+
+---
+
+### 五、明日用户上手验收指南（第一步怎么启动 + 连续验收脚本）
+
+#### 1. 本机准备与第一步启动（零风险，不覆盖原 `E:\Wisp` 未提交修改）
+隔离验收目录已就绪（自带非凭据模型配置、`houdini_walkthrough_014b` 样板及本地图标缓存，复用已有 `.venv` 与 Windows 系统凭据库）：
+```powershell
+# 方式 A（推荐，直接启动隔离验收版本，原 E:\Wisp 丝毫不动）：
+cd E:\Wisp-014b
+E:\Wisp\.venv\Scripts\python.exe app.py
+```
+- 打开工作台后：点击顶部「一键启动 Houdini 练习场」等待状态变绿「已连接」，然后在教程列表选择 **「Houdini 连续跟练样板：球体建构、上色与飞碟变换（09:05–13:50）」**，点击「开始跟练」即可！
+- *(也可直接拉起悬浮卡：`E:\Wisp\.venv\Scripts\python.exe -m overlay.runner houdini_walkthrough_014b --step 1`)*
+
+#### 2. 明日连续验收脚本（照做即可，约 5 分钟）
+1. **正常主干**：在空白 Houdini 练习场顶部 `Create` 工具架点一下 `Sphere`，再按 `#01` 按回车把球体落地到原点 → 切到 `#03` 点「◎ 照亮」确认高亮 `sphere_object1` 节点，双击进入内部后按 `Alt+K` → **预期**：自动转绿「已达成」。
+2. **故意漏接（负例）**：按 `#06` 放好 `color1` 节点但**先不连线**，切到 `#08` 按 `Alt+K` → **预期**：绝不判过，明确提示 `color` 输入口 0 未连线，且「◎ 照亮」指向 `color1` 顶部输入小圆点；连好线并按 `#09` 切蓝灯到 `color1` 后再查（或等心跳自动重查）→ **预期**：转绿通过。
+3. **故意错参数（负例）**：在 **`#10`** 接好 `transform1` 并亮蓝灯后，故意把 `Scale Y` 改为 `0.4`（或 `Uniform Scale` 改为 `0.5`）按 `Alt+K` → **预期**：严格报错且一句话直给 `Scale Y：当前 0.4 → 目标 1`（无叠甲）；改回 `1` 后立即转绿。随后到 `#12` 中键把 `Scale Y` 压扁到 `0.3` 按 `Alt+K` → **预期**：识别为合理自由调节（`reasonable_deviation`），不判错。
+4. **按键但未生效 / 错面板热键（负例）**：在 `#05`（`Tab`）把鼠标停在右侧 `Parameters` 面板按 `Tab` → **预期**：面板门控提示先移到目标面板、不触发；在 `#01`（无球体落地变化）或焦点未生效时按快捷键 → **预期**：仅提示“已检测到按键（线索）”，状态未变绝不自动判过或跳步。
+5. **跟练中随时提问**：在 `#10` 错参数态与修正态分别点悬浮卡底栏「💬 问助教」，先点免打字胶囊「我哪里错了？」→ **预期**：不抢 Houdini 焦点直接结合当前节点/参数回答；再点击输入框打字问一句“这个节点干嘛的？”回车发送（或按 `Esc`）→ **预期**：不退出跟练窗、回答随修改前后精准变化，且发送/`Esc` 后焦点立即还给 Houdini。
+
+*(已完成 014-B 开发、回归与隔离桌面实机检查并推送 `feat/014-b-bugfix-walkthrough`，现按约定停下，不合并 `main`、不打标签，待用户明天实机体验后再定夺下一步。)*
+
+---
+
 ## 014-A · 四项核心能力循证调查回信（仅调查与回信，不开发）
 
 > **边界与合规声明**：严格在基于 `origin/main`（`2d4d0de`）的独立干净 `worktree` 完成只读调查、隔离桌面 `houdini.exe 22.0.368` 小实验与回信。**零修改业务代码、永久配置、用户工程、网关及本地热修复；未进入 `014-B` 开发；不含任何 Key/Token、私密路径或截图文件**（实测标注截图仅本机留存）。完整证据链分存以下 5 份详证报告：
