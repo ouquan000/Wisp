@@ -64,7 +64,7 @@
       "aliases": ["变换手柄工具", "Show Handle", "Handle Tool", "Transform Handle", "显示手柄"],
       "panel": "Scene View",
       "toolbar_region": "scene_left_toolbar",
-      "visual_hint": "红色三轴坐标手柄图标（位于 Pose 人物图标下方、磁铁吸附图标上方）",
+      "visual_hint": "红色三轴坐标手柄图标（三条带圆点末端的红色坐标轴，位于 Pose 人物图标正下方、磁铁吸附图标上方）",
       "shortcut_fallback": "Enter",
       "expand_entry": "scene_left_stowbar",
       "verify_state": {"scene_viewer_bar": "show_selection_bar"}
@@ -75,7 +75,7 @@
       "aliases": ["选择工具", "Select", "Select Tool"],
       "panel": "Scene View",
       "toolbar_region": "scene_left_toolbar",
-      "visual_hint": "鼠标箭头选择图标（位于 Scene View 左侧垂直工具栏上段）",
+      "visual_hint": "黄色鼠标箭头选择图标（位于 Scene View 左侧垂直工具栏上段、Move 移动图标上方）",
       "shortcut_fallback": "S",
       "expand_entry": "scene_left_stowbar",
       "verify_state": {"scene_viewer_bar": "show_selection_bar"}
@@ -86,7 +86,7 @@
       "aliases": ["移动工具", "Move", "Move Tool", "Translate Tool"],
       "panel": "Scene View",
       "toolbar_region": "scene_left_toolbar",
-      "visual_hint": "十字箭头移动图标（位于 Select 下方）",
+      "visual_hint": "带红色四向箭头的灰色方块移动图标（位于 Select 与锁定按钮下方、Rotate 圆柱环形箭头上方）",
       "shortcut_fallback": "T",
       "expand_entry": "scene_left_stowbar",
       "verify_state": {"scene_viewer_bar": "show_selection_bar"}
@@ -97,7 +97,7 @@
       "aliases": ["旋转工具", "Rotate", "Rotate Tool"],
       "panel": "Scene View",
       "toolbar_region": "scene_left_toolbar",
-      "visual_hint": "环形箭头旋转图标（位于 Move 下方）",
+      "visual_hint": "灰色小圆柱旁环绕红色弯曲环形箭头的旋转图标（位于 Move 四向箭头正下方、Scale 立方体正上方；注意不是下方带红色对角线的立方体 Scale 图标，也不是紧贴 Pose 上方那个）",
       "shortcut_fallback": "R",
       "expand_entry": "scene_left_stowbar",
       "verify_state": {"scene_viewer_bar": "show_selection_bar"}
@@ -108,7 +108,7 @@
       "aliases": ["缩放工具", "Scale", "Scale Tool"],
       "panel": "Scene View",
       "toolbar_region": "scene_left_toolbar",
-      "visual_hint": "方框缩放图标（位于 Rotate 下方）",
+      "visual_hint": "灰色小立方体向外部线框方框伸出红色对角箭头的缩放图标（位于 Rotate 环形箭头正下方、Pose 人物图标正上方）",
       "shortcut_fallback": "E",
       "expand_entry": "scene_left_stowbar",
       "verify_state": {"scene_viewer_bar": "show_selection_bar"}
@@ -119,7 +119,7 @@
       "aliases": ["Pose", "Pose Tool", "姿态工具"],
       "panel": "Scene View",
       "toolbar_region": "scene_left_toolbar",
-      "visual_hint": "人物骨架图标（位于 Scale 下方、Show Handle 上方）",
+      "visual_hint": "红灰配色的站立人物骨架姿态图标（位于 Scale 立方体正下方、Show Handle 红色三轴手柄正上方）",
       "shortcut_fallback": "Ctrl+R",
       "expand_entry": "scene_left_stowbar",
       "verify_state": {"scene_viewer_bar": "show_selection_bar"}

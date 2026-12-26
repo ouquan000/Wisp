@@ -564,8 +564,16 @@ class WispHudCard:
     def _apply_font_scale(self, scale: float, *, persist: bool = False) -> None:
         clamped = clamp_font_scale(scale)
         self._font_scale = clamped
+        # Cap compact Row 0 top-bar chrome fonts so A-/A+/重置/收起/× never clip off the right edge
+        chrome_font_ids = {
+            id(getattr(self, "_font_step", None)),
+            id(getattr(self, "_font_micro", None)),
+            id(getattr(self, "_font_micro_bold", None)),
+            id(getattr(self, "_font_close", None)),
+        }
         for font_obj, base_pt in self._font_bases:
-            font_obj.configure(size=max(7, int(round(base_pt * clamped))))
+            eff_scale = min(clamped, 1.08) if id(font_obj) in chrome_font_ids else clamped
+            font_obj.configure(size=max(7, int(round(base_pt * eff_scale))))
         if hasattr(self, "_btn_font_dec"):
             self._btn_font_dec.configure(fg=self._dim if clamped <= MIN_FONT_SCALE + 1e-3 else self._muted)
             self._btn_font_inc.configure(fg=self._dim if clamped >= MAX_FONT_SCALE - 1e-3 else self._muted)

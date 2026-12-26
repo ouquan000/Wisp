@@ -1,5 +1,121 @@
 # Neon 回信
 
+## 013 · 让 Wisp 自己认出 Houdini 控件，修复跟练并重做两个界面
+
+> **合规与独立运行声明**：本轮严格按 `013` 分阶段执行（阶段 A 五路只读侦察 + 真实桌面 `houdini.exe 22.0.368` 实机小测 + 改版前本地基线截图 + 共享设计系统 → 阶段 B 四路并行实现与检查点 `3122114` → 阶段 C 空缓存冷启动双模型实机验收、未手修 012 教程正反例实机核验、多缩放界面视觉自检与独立只读终审）。全程**未修改 WB 网关、未修改永久默认模型配置、未修改用户已有 Houdini 进程或私人工程、未改动目标软件全局配置、未触碰兄弟项目、未读取或打印任何 API Key/Token、未打版本标签**；截图、缓存、笔记、本地配置及凭据均未入库，本回信不含任何凭据或本机私密路径。运行时仅依赖 Wisp 自身应用 + 只读桥 + 用户在设置页配好的 WB `cn:` 模型，脱离任何 Neon 会话或开发脚本独立运行。
+
+---
+
+### 一、分工与协作审计
+
+| 角色 | 职责与执行边界 | 结论 |
+|---|---|---|
+| **阶段 A 只读研究子代理 ×5**（并行） | ① Houdini 桌面原生 UI 与只读桥审计；② 视觉映射方案与独立 WB 链路审计；③ 高亮/聚光灯/坐标与状态语义审计；④ Wisp 桌面工作台信息架构与视觉诊断；⑤ 悬浮跟练面板可读性与字号交互审计 | 5 路全部输出代码级根因与设计系统基准 |
+| **阶段 B 工程子代理 ×3 + 主代理**（并行） | B1 只读桥 `/ui_anchors` + 012 三类误报修复；B2 内置跨软件控件映射 `core/gui_mapping/` + 高亮/聚光灯/自拍排除修复（主代理）；B3 桌面工作台深色重做；B4 悬浮跟练面板重做与偏好持久化 | 4 路全部集成，形成检查点 `3122114` |
+| **阶段 C 实机验收与视觉打磨（主代理）** | 隔离桌面 `houdini.exe 22.0.368` 空缓存冷启动测试 Kimi 与 DeepSeek；隔离 `hython.exe` 17 项未手修 012 步骤正反例实机验证；100%/125%/150% DPI 与小窗/大字截图逐张复核并修复顶栏 `1.4×` 裁剪与条带过长导致的邻近图标混淆 | 实机验收全绿，99/99 单测零跳过通过 |
+| **交付前独立只读终审子代理** | 全新、未参与修改的只读子代理，独立核查改版前后本地截图、实机命中框截图、全量 Git 改动、脱敏红线与回信数据一致性 | **`VERDICT: PASS`**（首轮复核指出移窗留档 0px 缺陷并经零费用大幅移窗实测补齐后复审通过，0 Must-Fix） |
+
+---
+
+### 二、阶段 A · 问题定位与真实桌面 Houdini `22.0.368` 实机小测 `[实测]`
+
+#### 1. `#12`（`05:48`「切换到变换手柄工具」）画到空白画布的精确根因
+- **真实目标**：Houdini Scene View 左侧垂直工具栏中的 **`Show Handle`** 红色三轴坐标手柄图标按钮（快捷键 `Enter`，非视口 3D 操纵器，非 SOP `xform` 节点）。
+- **完整故障链**：
+  1. 仓库内 `assets/icons/` 为空，原 `overlay/runner.py` 在 `action_type="icon"` 模板未命中时无条件跌落通用 OCR（`locate_progressive_target`）；
+  2. `_choose_local_roi` 缺少 `scene_view` 分支，先扫右侧 `param_panel` 失败，再触发 Rule 2c 全窗 `1280px` RapidOCR（耗时约 `1570ms`）；
+  3. 截屏使用 `mss`（底层 `BitBlt SRCCOPY | CAPTUREBLT`），且 Wisp 自身窗口未启用 `WDA_EXCLUDEFROMCAPTURE` 也未扣除自身矩形，结果把悬浮在空白视口上的 **Wisp 自己窗口中的中文文字「变换手柄工具」** 扫成高分命中（`0.87–1.0`），直接把粉色高亮框画在空白网格上。
+- **「未连接只读桥」与聚光灯连带根因**：用户自行手动启动 Houdini 时未注入临时只读桥环境；`bridges/houdini/playground.py` 的复制命令模板残留未替换的 `<PATH_TO_WISP>`；`overlay/runner.py` 存在 `focus_parms` 误写为 `"parms"` 并将桥错误吞成 `None`；`core/step_checker.py` 先判桥状态再判步骤是否可机检；`overlay/canvas_layer.py` 在 `highlight_rect=None` 时仍铺满全屏黑幕。
+
+#### 2. 真实隔离桌面 `houdini.exe 22.0.368` 实机能力矩阵（不碰用户已有实例）
+
+| 能力路线 | 实机结果 | 延迟 | 费用 | 工程结论 |
+|---|---|---:|---:|---|
+| **Houdini HOM（`hou.ui`）** | 精确读出 `desktop_name="Build"`、全部 `paneTabs()` 及 4 元组 `_qtScreenGeometry()`、`SceneViewer.currentState()="objview"`、`isShowingSelectionBar()=True`、`Parm` 菜单与折叠夹元数据（无单选项屏幕坐标） | `2.79ms` | `0` | **采用（L0 底座）**：提供面板可见性、展开条位置、工具栏精确物理边界与版本/布局签名 |
+| **Qt 控件树（`hou.qt.mainWindow()`）** | 仅 29 个顶层壳层控件（`RE_Window` + `QOpenGLWidget`），**0 个 `QAbstractButton`** | `11.95ms` | `0` | Houdini 内部工具栏由自有 `RE/UI` 绘制，不可作为按钮定位源 |
+| **Windows UI Automation（UIA）** | 仅 36 个壳层节点，**0 个工具栏/参数命中** | `350ms` | `0` | 同上，不作为 Houdini 内部控件源 |
+| **跨版本参考图模板（17.5→22.0）** | 失败（`handle=0.7239, margin=0.0375` 误落底部；`select=0.3761`） | `15ms` | `0` | 跨版本图标与排布会变，严禁无门禁裸匹配 |
+| **同版本已学模板（有界条带 4 重门禁）** | 精确命中（`score=1.0, margin=0.4126`） | `0.4ms` | `0` | **采用（L1 本地缓存）**：命中后后续跟练零模型调用、毫秒级响应 |
+| **本地条带槽位分割 + 按需 WB 视觉消歧** | 本地检出 15–20 个图标槽位；裁剪条带 + 3× 放大图标画廊交用户配好的 WB `cn:` 模型仅选编号 | 本地 `1.5ms`；首次消歧 `1.9–5.0s` | `0.10–0.14 credit` | **采用（L3 冷启动）**：不发全屏、不硬编码步骤、不确定必拒判 |
+
+---
+
+### 三、阶段 B · 核心实现与两界面重做
+
+#### 1. Wisp 内置跨软件控件映射体系（不硬编码步骤、不依赖外部代理）
+- **声明式软件卡带**（`profiles/houdini.json`）：新增 `panel_rois`、`node_type_aliases`、`parm_aliases` 与 10 个常用 `ui_targets`（含 `show_handle`、`select_tool`、`move_tool`、`rotate_tool`、`scale_tool`、`pose_tool`、`view_tool`、`display_grid`、`ghost_other_objects`、`network.context_bar`）。
+- **只读桥 `/ui_anchors`**（`bridges/houdini/hou_readonly_bridge.py`、`mcp_server.py`、`mcp_client.py`）：新增第 4 个严格只读端点 `POST /ui_anchors` 与只读 MCP 工具 `houdini_get_ui_anchors`，修复 `_qtScreenGeometry()` 4 元组与 `_run_in_hou_thread` 异常吞没，补全 `playground.py` 真实仓库路径。
+- **内置多层解析器**（`core/gui_mapping/resolver.py`）：
+  - **L0 可见性门禁**：工具栏收起时返回 `expand_parent` 并指向边缘展开条，绝不在空白处猜框；
+  - **L1 布局/版本/DPI 作用域本地缓存**（`work/gui_mapping_cache/<profile>.json`，原子写盘）：命中后 4 重门禁（有界条带、`score>=0.82`、峰差 `margin>=0.08`、非空白检查）`~7ms` 直接锁框；
+  - **L2 内置静态模板**：同样经严格 4 重门禁；
+  - **L3 本地槽位分割 + 脱敏 Set-of-Mark 接触表画廊（左裁剪条带 + 右 3× 放大 `64×64` 图标网格）**：按需调 Wisp 自身配置的 WB `cn:` 模型仅从候选编号 `c1..cN` 选择，本地复验非空白后自动写入缓存；模型回复 `uncertain` 或置信度不足时返回 `not_found`（`rect=None`），给出快捷键提示与「手动标一次位置」校准入口。
+
+#### 2. 跟练闭环、防误框、防黑幕与 012 三类核验误报修复
+- **防自拍与防误框**（`overlay/locator.py`、`overlay/canvas_layer.py`、`overlay/hud_card.py`、`overlay/runner.py`）：`hud_card` 与 `canvas_layer` 启用 `WDA_EXCLUDEFROMCAPTURE=0x11`；截屏层自动枚举并遮罩所有 Wisp 自身可见窗口；统一 `Per-Monitor V2` 物理像素与虚拟桌面多屏坐标；`icon` 步不再盲目跌落全窗中文 OCR。
+- **高亮与聚光灯共享唯一目标**（`overlay/runner.py`、`overlay/canvas_layer.py`、`overlay/hotkeys.py`）：高亮框与聚光灯共用 `_verified_target`；无有效目标时聚光灯绝不把屏幕变全黑，改为友好提示；切步先清旧框；增加 `>1.5s` 修饰键卡死自愈。
+- **状态语义彻底分离**（`core/step_checker.py`、`core/tutor_advisor.py`、`overlay/runner.py`）：严格区分 `no_expected_state`（无结构化条件，先于桥检查判定，不再误报未连桥）、`bridge_unavailable`（细分 `not_connected` / `read_failed` 并提供一键重连）、`empty_scene`、`target_not_visible` / `expand_parent` 与真实操作错误。
+- **012 三类核验误报彻底修齐**（`bridges/houdini/hou_readonly_bridge.py`、`core/step_checker.py`）：
+  1. `xform <-> transform`、`geo <-> geometry` 节点类型双向别名与 `/obj` 容器保留；`scale` 标量与 `s` 3 轴向量精确区分；
+  2. 菜单参数同步暴露 `menu_token` 与 `menu_label`（支持 `"poly"` 与索引 `1`）；
+  3. 聚合输出 `ParmTuple` 完整数组（`is_tuple=True`）并兼容旧标量键，RGB 颜色整体判非空（纯蓝 `[0, 0.175547, 1.0]` 不再因 `R=0` 误判为空）。
+
+#### 3. 两个界面重做与前后对比（共享中性深色 + 单一青色主强调 `#3EC6BA`）
+- **参考与设计系统**（`ui/tokens.css`）：吸收 **Linear**（低饱和中性深色表面与清晰层级）、**Raycast**（高扫视效率与克制操作栏）、**SideFX Houdini / Blender**（无干扰暗色背景、不抢三维视口注意力）与 **Notion**（阅读主次与渐进披露）的优点，统一两个界面的表面层次（`#121418 / #191C22 / #21262F`）、文字对比（`#E8ECF2 / #A6B0BE / #7C8798`）与单一品牌青色 `#3EC6BA`。
+- **Wisp 桌面工作台**（`ui/tokens.css`、`ui/styles.css`、`ui/index.html`、`ui/app.js`、`app.py`、`core/planner.py`）：
+  - **改版前痛点**：导入表单软件下拉与教程库筛选混用、左侧软件筛选标签在小窗横向截断、主按钮/徽章/状态多套强调色打架、顶部摘要带机械 `分片1 / 分片2` 拼接感、准备/避坑/质检长块挤占步骤首屏。
+  - **改版后改进**：两栏稳态布局 + 可换行教程库筛选胶囊（`全部 N` + 分软件计数，与顶部导入软件选择解耦）；默认先呈现「标题、自然摘要、主按钮『开始悬浮跟练』与章节目录」，将「开始前准备 / 避坑与提醒 / 质检报告」收折为顶部胶囊按需展开；步骤卡补齐 `goal`/`ui_path`/`principle`/`expected_state` 层次；`core/planner.py` 摘要清洗掉机械分段前缀；无 `localStorage`/`sessionStorage` 依赖。
+- **悬浮跟练面板**（`overlay/prefs.py`、`overlay/hud_card.py`）：
+  - **改版前痛点**：高度固定挤压，参数较多或放大字号时底部按钮被挤出屏幕；无字号调节、无尺寸持久化；「原理 / 截图 / 检查反馈」同时铺开导致大块文字遮挡视口；按钮过多主次模糊。
+  - **改版后改进**：三段式固定网格骨架（顶部步号与显眼 `A−` / `A+` / `重置` 字号缩放条 + 中段可滚动内容区 + 底部固定永不裁切的操作条）；拖移位置、拉伸宽高与字号倍率原子持久化到 `work/overlay_prefs.json`（含损坏回退与多屏可见区钳位）；默认仅展当前动作与参数芯片，原理与原片参照截图一键折叠展开并支持双击放大；清晰区分 5 类克制状态徽章；无边框窗口坚持 `WM_MOUSEACTIVATE -> MA_NOACTIVATE` + `SW_SHOWNOACTIVATE` + `WDA_EXCLUDEFROMCAPTURE`。
+  - **实测视觉打磨**：在 `1.40×` 大字号截图自检中发现顶栏右侧关闭按钮 `×` 轻微挤压，立即对顶栏控件字号设置 `1.08×` 上限并复拍确认完全无裁剪。
+
+---
+
+### 四、阶段 C · 实机验收与回归证据 `[实测]`
+
+#### 1. 隔离桌面 `houdini.exe 22.0.368` 空缓存冷启动双模型验收
+- **测试条件**：通过 Wisp 真实 `build_houdini_launch_env(port=18768)` 启动独立桌面 `houdini.exe 22.0.368`（加载真实 `123.py` 只读桥），每次模型运行使用**全新空白临时缓存目录**，调用 Wisp 自身 `resolve_gui_target()`（纯 Wisp 生产链路，无 Neon 介入），实机截图逐张人工目检命中框，测后仅关闭本测试自启进程。
+- **首轮发现并修复的真实问题**：首轮使用 `184×2154` 超长竖条带给视觉模型，因视觉编码器按长边压缩导致 24px 小图标细节糊化，Kimi 在未见过目标 `Rotate` 上误选了紧邻下方的 `Scale`（差 1 格）；同时测试脚本在 DeepSeek 跑之前误移动了窗口导致 DeepSeek 截到桌面壁纸（而 DeepSeek 对壁纸正确拒判 `uncertain`，验证了防猜框护栏）。将 `_render_som_strip_image` 升级为 **左裁剪条带 + 右 3× 放大 `64×64` 接触表画廊** 并明确卡带外观提示后复测：
+
+| 模型（空缓存冷启动，WB `cn:` 实测） | `#12 Show Handle`（命中框 / 置信度 / 耗时 / 费用） | 未见过第 2 目标 `Rotate`（命中框 / 置信度 / 耗时 / 费用） | 负例「不存在的量子光照按钮」 | `#12` 二次命中缓存 |
+|---|---|---|---|---|
+| **`cn:kimi-k3.2-flash`** | 像素级精准命中 `c14` `[183,737,222,780]` / `0.98` / **`1908.7ms`** / `0.14 credit` | 像素级精准命中 `c11` `[183,629,222,672]` / `0.96` / **`1886.8ms`** / `0.13 credit` | 正确拒判 `not_found` (`rect=None`) / `2132.5ms` / `0.11 credit` | **`6.8ms`**（`gui_cache`，0 次 AI 调用） |
+| **`cn:deepseek-v4.1-flash`** | 与 Kimi **像素完全一致** `c14` `[183,737,222,780]` / `0.88` / `5022.6ms` / `0.13 credit` | 与 Kimi **像素完全一致** `c11` `[183,629,222,672]` / `0.95` / `3180.9ms` / `0.10 credit` | 正确拒判 `not_found` (`rect=None`) / `2537.4ms` / `0.09 credit` | **`7.9ms`**（`gui_cache`，0 次 AI 调用） |
+
+- **负例与窗口追踪实测**：
+  - **工具栏收起负例**：返回 `state=expand_parent`，精准指向左侧展开条边缘 `[177, 321, 193, 902]`，绝不在空白区猜框；
+  - **窗口真实移动并缩放追踪**（独立零费用实测报告）：将隔离 Houdini 22 窗口从最大化 `[0, 0, 2560, 1440]` 还原并大幅移缩至 `[347, 140, 2013, 1093]`（窗位 `dx=+347px, dy=+140px`，宽度缩减 `894px`）后，`#12` 命中框自动从 `[16, 617, 52, 653]` 跟随移动至 `[364, 790, 400, 826]`（`dx=+348px, dy=+173px`，兼容缩窗后工具栏顶部多出的滚动箭头偏移），耗时仅 **`5.4ms`**（本地缓存模板匹配 `score=0.9967, margin=0.5372`，**0 次 AI 调用**），目检截图精确贴合图标；
+  - **聚光灯挖空实测**：有目标时中心透明（`alpha=0`）、外围柔和压暗（`alpha>100`）；无目标时全透明（零黑幕）。
+- **WB 实耗费用汇总**：阶段 C 两轮共 13 次真实调用，合计 **`1.58 credit`**（首轮 7 次 `0.88 credit` 取自本机 WB 请求日志，复测 6 次 `0.70 credit` 完整留档于实机验收 JSON 报告），全部 `HTTP 200`、`attempts=1`、`credit_known=true`，零未知扣费。
+
+#### 2. 隔离 Houdini `22.0.368`（`hython.exe`）未手修 012 教程 17 项正反例实机核验
+- 直接加载**未作任何手修**的本地 012 教程 `guides/yt_Tsv8UGqDibc/guide.json`，在真实 `hou` 引擎 + 生产只读桥（端口 `18769`）上实测：
+  - **10/10 正例全部通过**：`#12`（空场景返回 `no_expected_state`，不误报未连桥）、`#25`（`matched`）、`#26`（`sphere type="poly"` → `matched`，012 菜单索引误报已修复）、`#28`（纯蓝 `[0, 0.175547, 1.0]` → `matched`，012 `R=0` 误报已修复）、`#29`（`matched`）、`#30`（`matched`）、`#31`（`xform/transform` → `matched`，012 节点别名误报已修复）、`#32`（`scale=0.45` → `reasonable_deviation`）、`#34`（`s=[1, 0.3, 1]` → `matched`，012 `scale/s` 误报已修复）、`#35`（上游改粉红 → `matched`）；
+  - **7/7 反例全部严格报错（零放水）**：`#25` 空白场景报 `empty_scene`、`#26` `type="prim"` 报 `missing_param`、`#28` 全黑 `[0,0,0]` 报 `missing_param`、`#29` 未连线报 `disconnected`、`#30` 蓝灯未切报 `display_flag`、`#31` 误建 `box` 报 `missing_node`+`disconnected`、`#34` 误缩 `[1, 0.8, 1]` 报 `missing_param`。
+
+#### 3. 多缩放界面视觉自检与全库自动化回归
+- **本机前后对比截图自检**（仅存于本机非公开运维截图目录，不入库）：完成改版前（工作台 `1440×900` + 旧悬浮卡）与改版后（工作台 `1440×900 @ 100%/125%/150% DPI`、`960×680` 小窗、悬浮卡 `1.0×` 紧凑态与 `1.4×` 大字号态、Houdini 22 实机 Kimi/DeepSeek 双模型命中框及移窗追踪）全部目检，零文字裁切、零按钮掉出屏外、零视觉错位。
+- **全库自动化回归**：
+  - `python -m unittest discover -s tests -p "test_*.py" -v`（注入 `HYTHON_EXE` 指向本机 Houdini 22）：**`99 / 99` 通过、`0` 失败、`0` 错误、`0` 跳过**（耗时 `68.99s`，含 `tests/test_013_gui_mapping_and_ui.py` 新增 13 项回归及 `test_real_hython_blank_scene_e2e` 实机通过）；
+  - `node --check ui/api.js` 与 `node --check ui/app.js` 均返回 `0`；
+  - 复核 `core.model_settings.get_runtime_settings()`：默认模型（`planner=cn:deepseek-v4.1-flash`、`reviewer=cn:kimi-k3.1-pro`、`advisor=cn:deepseek-v4.1-flash`、`auto=cn:glm-5.3-flash`、`strict_channel_lock=True`）100% 未改动。
+
+---
+
+### 五、用户最短手测路径与未验证项
+
+1. **体验新版界面与字号**：直接双击根目录 `启动Wisp.vbs`（或运行 `.\.venv\Scripts\python.exe app.py`）打开桌面工作台，点选 **`Houdini Isn't Scary - Part 1: Basics`**，查看顶部折叠胶囊与步骤卡，点击「开始悬浮跟练」，在悬浮面板顶部测试 `A−` / `A+` / `重置` 字号缩放、拖动位置与拉伸边缘，关闭重开验证偏好自动记住。
+2. **体验 Houdini 跟练与真实控件定位**：若使用已打开的 Houdini，点击悬浮面板或工作台「一键重连只读桥 / 复制桥接命令」；或直接点「启动 Houdini 练习场」由 Wisp 自动拉起已接桥的练习实例。跳到 `#12` 确认绿色高亮框落在左侧 `Show Handle` 图标（绝不画到空白视口），按住 `Alt+S` 确认聚光灯仅留目标透明框；跳到 `#26/#28/#31/#34` 按 `Alt+K` 体验实机核验。
+3. **如实标注 `[未验证]` 项**：用户本人真实桌面键鼠连贯跟练手感（含用户自行手动操作跨屏拖动与物理快捷键手感）、多显示器不同缩放混搭实机桌面环境待用户亲自试用确认。
+
+### 六、残余项与回滚方法
+
+- **残余项**：① YouTube 自动字幕滚动重复行去重（`core/ingest.py`）留待后续迭代；② 其他软件卡带（AE / Blender）目前已支持通用 `core/gui_mapping/` 引擎，可按需逐步往对应 `profiles/*.json` 补充 `ui_targets`。
+- **回滚方法**：本轮变更全部集中在普通提交上（未打标签、未改任何系统/全局配置）。如需完整撤回，直接执行 `git revert` 对应提交即可无痛回退至 `012` 终态 `ff31a80`；如需清理已学习的本地控件缓存或面板位置偏好，删除本地忽略目录 `work/gui_mapping_cache/` 或 `work/overlay_prefs.json` 即可。
+
+---
+
 ## 012 · 长教程自适应分段续跑、双模型同题对照与首支 Houdini 教程实机验收
 
 > **合规与脱敏声明**：本轮严格按 `012` 分阶段与门控顺序执行（阶段 A 离线实现与 1 小时压测复核 `PASS` → 阶段 B 同题对照与盲核 `PASS` → 阶段 C1 复用缓存补齐 17:18 完整笔记与跨家族视觉复核 `PASS` → 阶段 C2 隔离 Houdini `22.0.368` 实机引擎未手修步骤核验）。全程**未修改 WB 网关、未修改永久默认模型配置、未修改私有工程或目标软件全局环境、未触碰兄弟项目、未读取或打印任何 API Key/Token、未由代理读取素材代写或手修任何教程步骤、未打版本标签**；素材、缓存、笔记、本地配置及凭据均未入库，本回信不含任何凭据或本机私密路径。

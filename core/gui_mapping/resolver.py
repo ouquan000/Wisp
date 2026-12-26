@@ -483,31 +483,126 @@ def match_template_in_strip(
 
 
 def _render_som_strip_image(strip_bgr: np.ndarray, slots: list[ToolbarSlot]) -> np.ndarray:
-    """Create a compact, sanitized Set-of-Mark strip with clear numbered callouts (zero viewport content)."""
-    h, w = strip_bgr.shape[:2]
-    # Upscale small strips 2x so vision models see tiny 24px icons crystal clearly!
-    zoom = 2 if w <= 72 else 1
-    up_w, up_h = w * zoom, h * zoom
-    up = cv2.resize(strip_bgr, (up_w, up_h), interpolation=cv2.INTER_CUBIC if zoom > 1 else cv2.INTER_AREA)
-    label_pad = 92
-    canvas = np.full((up_h, up_w + label_pad, 3), (20, 23, 29), dtype=np.uint8)
-    canvas[:, :up_w] = up
+    """Create a compact, near-square Set-of-Mark contact sheet (zero viewport content).
 
+    Combines:
+      - Left column: trimmed vertical strip (only covering detected slots, dropping blank tail)
+        with numbered callouts so vertical adjacency & group order stay crystal clear.
+      - Right grid: 3x-zoomed 64x64 individual icon tiles labeled c1..cN so vision models can
+        easily distinguish tiny 24px icons (e.g. Move vs Rotate vs Scale vs Pose vs Show Handle)
+        without tall-image downscaling blur.
+    """
+    h, w = strip_bgr.shape[:2]
+    if not slots:
+        return strip_bgr.copy()
+
+    # 1. Build trimmed vertical overview strip (drop long blank tails so aspect ratio stays healthy)
+    min_y = max(0, min(s.local_rect[1] for s in slots) - 10)
+    max_y = min(h, max(s.local_rect[3] for s in slots) + 12)
+    trimmed = strip_bgr[min_y:max_y, :]
+    th, tw = trimmed.shape[:2]
+
+    # Keep overview strip <= 760px tall so vision encoders never crush tiny icons
+    overview_scale = 1.5 if (tw <= 64 and th * 1.5 <= 760) else min(1.0, 760.0 / max(1, th))
+    ov_w = max(24, int(round(tw * overview_scale)))
+    ov_h = max(40, int(round(th * overview_scale)))
+    ov_img = cv2.resize(
+        trimmed,
+        (ov_w, ov_h),
+        interpolation=cv2.INTER_CUBIC if overview_scale > 1.0 else cv2.INTER_AREA,
+    )
+    callout_w = 56
+    left_w = ov_w + callout_w
+
+    # 2. Build 3x-zoomed contact-sheet gallery of every slot on the right
+    cols = 4 if len(slots) > 12 else 3
+    rows = (len(slots) + cols - 1) // cols
+    tile_img_size = 64
+    tile_header_h = 22
+    tile_pad = 8
+    cell_w = tile_img_size + tile_pad * 2
+    cell_h = tile_img_size + tile_header_h + tile_pad * 2
+    grid_pad = 14
+    right_w = cols * cell_w + grid_pad * 2
+    right_h = rows * cell_h + grid_pad * 2 + 26
+
+    total_w = left_w + 14 + right_w
+    total_h = max(ov_h + 24, right_h)
+    canvas = np.full((total_h, total_w, 3), (20, 23, 29), dtype=np.uint8)
+
+    # Paste trimmed vertical strip + callouts on the left
+    ox_strip = 8
+    oy_strip = 12
+    canvas[oy_strip : oy_strip + ov_h, ox_strip : ox_strip + ov_w] = ov_img
     for s in slots:
-        bx1, by1, bx2, by2 = (v * zoom for v in s.local_rect)
-        cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (186, 198, 62), 2)
-        cy = (by1 + by2) // 2 + 5
-        cv2.line(canvas, (bx2 + 2, (by1 + by2) // 2), (up_w + 8, (by1 + by2) // 2), (186, 198, 62), 1)
+        bx1 = ox_strip + int(round(s.local_rect[0] * overview_scale))
+        by1 = oy_strip + int(round((s.local_rect[1] - min_y) * overview_scale))
+        bx2 = ox_strip + int(round(s.local_rect[2] * overview_scale))
+        by2 = oy_strip + int(round((s.local_rect[3] - min_y) * overview_scale))
+        cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (186, 198, 62), 1)
+        cy = (by1 + by2) // 2
+        cv2.line(canvas, (bx2 + 1, cy), (ox_strip + ov_w + 6, cy), (186, 198, 62), 1)
         cv2.putText(
             canvas,
             s.cid,
-            (up_w + 12, min(up_h - 4, max(14, cy))),
+            (ox_strip + ov_w + 9, min(total_h - 4, max(14, cy + 4))),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (238, 244, 250),
+            0.42,
+            (236, 242, 248),
             1,
             cv2.LINE_AA,
         )
+
+    # Vertical divider
+    div_x = left_w + 6
+    cv2.line(canvas, (div_x, 8), (div_x, total_h - 8), (52, 58, 70), 1)
+
+    # Title above right tile gallery
+    gx0 = left_w + 14 + grid_pad
+    gy0 = 32
+    cv2.putText(
+        canvas,
+        "ZOOMED SLOTS (top-to-bottom order: c1 -> cN)",
+        (gx0, 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        (180, 192, 206),
+        1,
+        cv2.LINE_AA,
+    )
+
+    for idx, s in enumerate(slots):
+        r = idx // cols
+        c = idx % cols
+        cx = gx0 + c * cell_w
+        cy = gy0 + r * cell_h
+        # Card background + subtle border
+        cv2.rectangle(canvas, (cx, cy), (cx + cell_w - 4, cy + cell_h - 4), (30, 34, 42), -1)
+        cv2.rectangle(canvas, (cx, cy), (cx + cell_w - 4, cy + cell_h - 4), (66, 74, 88), 1)
+        # Bold cid header
+        cv2.putText(
+            canvas,
+            s.cid,
+            (cx + 8, cy + 16),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (186, 198, 62),
+            1,
+            cv2.LINE_AA,
+        )
+        # Crop slot with slight padding and upscale cleanly to fit 64x64 preserving aspect ratio
+        lx1, ly1, lx2, ly2 = s.local_rect
+        patch = strip_bgr[max(0, ly1) : min(h, ly2 + 1), max(0, lx1) : min(w, lx2 + 1)]
+        if patch.size > 0:
+            ph, pw = patch.shape[:2]
+            sc = min(tile_img_size / max(1, pw), tile_img_size / max(1, ph))
+            nw = max(4, int(round(pw * sc)))
+            nh = max(4, int(round(ph * sc)))
+            up_patch = cv2.resize(patch, (nw, nh), interpolation=cv2.INTER_NEAREST if sc >= 2.0 else cv2.INTER_CUBIC)
+            px = cx + tile_pad + (tile_img_size - nw) // 2
+            py = cy + tile_header_h + tile_pad + (tile_img_size - nh) // 2
+            canvas[py : py + nh, px : px + nw] = up_patch
+
     return canvas
 
 
