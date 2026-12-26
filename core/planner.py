@@ -52,6 +52,38 @@ from core.profiles import load_profile
 
 _SUB_LINE_TS_RE = re.compile(r"^\[(?:(\d{1,2}):)?(\d{2}):(\d{2})\]")
 _INVALID_OCR_TARGET_RE = re.compile(r"[/\\、，,]|参数$|素材$")
+_REVIEW_LOG_LEAK_RE = re.compile(
+    r"(?:(?:[（(][^）)]*(?:补拍|特写|数值校正|校正|核对|画面中可直接看到|从补拍帧读取)[^）)]*[）)])"
+    r"|(?:数值校正\s*[：:][^。\n]*[。]?)"
+    r"|(?:补拍特写(?:确认)?\s*[：:][^。\n]*[。]?)"
+    r"|(?:(?:\d{1,2}:\d{2}(?:/\d{1,2}:\d{2})*\s*)?(?:的)?画面中可直接看到[^。\n]*[。]?)"
+    r"|(?:从补拍帧(?:读取|确认)[^。\n]*[。]?))",
+    re.IGNORECASE,
+)
+_TERM_NORMALIZATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"显示旗标（Display Flag）|显示旗标|Display Flag（蓝灯）"), "蓝灯（Display Flag）"),
+    (re.compile(r"\bPARAMETERS\b"), "参数面板（Parameters）"),
+    (re.compile(r"(?<![（(])Network View(?![）)])"), "节点图面板（Network View）"),
+)
+_NODE_INSTANCE_SUFFIX_RE = re.compile(r"^([a-zA-Z_]+?)(?:_object)?\d+$")
+_NODE_INSTANCE_REWRITES: dict[str, str] = {
+    "sphere_object": "geo",
+    "box_object": "geo",
+    "torus_object": "geo",
+    "grid_object": "geo",
+    "tube_object": "geo",
+    "geo": "geo",
+    "geometry": "geo",
+    "transform": "xform",
+    "xform": "xform",
+    "sphere": "sphere",
+    "color": "color",
+    "box": "box",
+    "merge": "merge",
+    "null": "null",
+    "polybevel": "polybevel",
+    "scatter": "scatter",
+}
 _SUMMARY_LEAD_PREFIX_RE = re.compile(
     r"^(?:本段|这一段|该段|第\s*\d+\s*(?:/\s*\d+\s*)?段)"
     r"(?:\s*[（(]\s*(?:第\s*)?\d+\s*/\s*\d+\s*段?\s*[）)])?\s*[：:，,、]?\s*"
@@ -288,7 +320,11 @@ def _build_system_prompt(profile: dict[str, Any], chunk_note: str = "") -> str:
 1. **画面+特写+面板OCR 优先于字幕**：字幕可能有同音错别字。参数名、具体数值、快捷键和界面文字，必须优先以高清参数面板特写图与本地 OCR 清单中真实可见的内容为准。
 2. **能看清的数字必须写进 `params`**：只要在参数特写图、完整帧或面板 OCR 清单里看到了具体参数数值（例如 `尺寸 XYZ = 500`、`X中的粒子 = 99`、`X旋转 = 0x-90.0°`、`发光半径 = 45`），务必逐条填进该步的 `params` 数组，**严禁偷懒留空**！
 3. **看不清就不许蒙**：如果关键参数被鼠标/弹窗遮挡或确实模糊看不清，必须设置 `"needs_review": true`，并在 `"review_note"` 中写清具体是哪一项没看清。
-4. **只留干货步骤**：跳过开场寒暄、点赞投币和重复废话，按操作逻辑拆成连贯可照做的实操步骤。
+4. **只留真实可操作主干步骤（严禁水步与误把演示当必做）**：
+   - 跳过开场寒暄、点赞投币和重复废话；连续纯口头界面区域介绍不要拆成多条无实操产出的 `hint` 水步。
+   - **区分“顺口演示后撤销/恢复”与“最终必做操作”**：如果老师只是演示拖动某个滑块或切到别的面板看一下，随后又撤回/复原（例如拖小 Uniform Scale 后又改回 1），**不要把它单独写成必做步骤**，以免用户照做后与后续步骤状态冲突。
+   - **统一小白友好的中文术语表**：同一概念全篇用统一称呼，英文界面词首次出现带中文人话解释——固定使用「蓝灯（Display Flag）」「节点图面板（Network View）」「参数面板（Parameters）」「顶部工具架（Shelf）」，严禁混用“显示旗标/蓝灯/Display Flag”多套称呼。
+   - **严禁输出后台审稿/补拍口吻**（禁止出现“数值校正”“补拍特写”“画面中可直接看到”等字样）。
 5. **跨软件通用动作类型（`action_type` 只能取以下 5 个值之一，且 `target` 必须合规）**：
    - `"hotkey"`：纯快捷键操作（`target` 填按键组合，如 `Ctrl+Y`、`Ctrl+D`、`Shift+A`）
    - `"quick_search"`：通过快捷搜索添加效果/命令/节点（`target` 填要搜索的精确名称，如 `高斯模糊`、`Form`、`Particular`、`Noise Texture`）
@@ -300,7 +336,10 @@ def _build_system_prompt(profile: dict[str, Any], chunk_note: str = "") -> str:
    - `"goal"`：一句话说清本步要达成的操作目标。
    - `"ui_path"`：有序分级界面路径数组（如 `["Offsetting", "Collisions and Limits", "Detect Collisions"]`），没有明确折叠层级时留空数组 `[]`。
    - `"principle"`：通俗解释本步原理及对画面/几何的影响（可替代或补充 `reason`）。
-   - `"expected_state"`：用于本地只读核验的结构化预期，**必须严格区分 `required`（必要条件）与 `adjustable`（可自由调节项）**；若画面与字幕缺少确切证据（例如看不清节点类型、端口或参数名），**必须留空字典 `{{}}`**，严禁猜测硬编！
+   - `"expected_state"`：用于本地只读核验的结构化预期，**必须严格区分 `required`（必要条件）与 `adjustable`（可自由调节项）**；
+     - `node_types`、`connections`、`display_node_type`、`params[].node_type` **必须填写节点真实类型名**（如 `geo`、`sphere`、`color`、`xform`），**严禁把带数字后缀的实例名**（如 `sphere_object1`、`sphere1`、`color1`、`transform1`）填进 `node_type`！
+     - 双击进入容器节点（如进入 `sphere_object1` 内部）时，请在 `required` 中填写 `"network_path_contains": "sphere_object"` 以校验层级切换；
+     - 若画面与字幕缺少确切证据（例如纯视角观察或看不清参数名），**必须留空字典 `{{}}`**，严禁留下全空数组的伪核验壳！
 8. **只输出纯 JSON 对象**，不要包含任何 Markdown 解释文字。
 
 JSON 结构模板：
@@ -618,6 +657,112 @@ def _build_user_content_for_frames(
     return user_content
 
 
+def _clean_user_text(text: str) -> str:
+    """Strip leaked reviewer audit notes and normalize beginner-friendly terminology."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _REVIEW_LOG_LEAK_RE.sub("", raw)
+    for pat, repl in _TERM_NORMALIZATIONS:
+        cleaned = pat.sub(repl, cleaned)
+    # Collapse duplicate parenthetical wrappers like 蓝灯（Display Flag）（Display Flag）
+    cleaned = re.sub(r"（Display Flag）\s*（Display Flag）", "（Display Flag）", cleaned)
+    cleaned = re.sub(r"（Network View）\s*（Network View）", "（Network View）", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ；;，,")
+    return cleaned
+
+
+def _normalize_expected_node_type(raw_type: Any) -> str:
+    """Correct accidental node instance names (e.g. 'sphere_object1', 'color1') into real node types."""
+    s = str(raw_type or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if low in _NODE_INSTANCE_REWRITES:
+        return _NODE_INSTANCE_REWRITES[low]
+    m = _NODE_INSTANCE_SUFFIX_RE.match(low)
+    if m:
+        stem = m.group(1).strip("_")
+        if f"{stem}_object" in _NODE_INSTANCE_REWRITES and "_object" in low:
+            return _NODE_INSTANCE_REWRITES[f"{stem}_object"]
+        if stem in _NODE_INSTANCE_REWRITES:
+            return _NODE_INSTANCE_REWRITES[stem]
+    return s
+
+
+def _sanitize_expected_state(expected: dict[str, Any]) -> dict[str, Any]:
+    """Deterministically clean expected_state: fix instance-name node_types and drop empty required shells."""
+    if not isinstance(expected, dict) or not expected:
+        return {}
+    out = dict(expected)
+    req = out.get("required")
+    if isinstance(req, dict):
+        req_clean = dict(req)
+        if isinstance(req_clean.get("node_types"), list):
+            req_clean["node_types"] = [
+                nt for nt in (_normalize_expected_node_type(x) for x in req_clean["node_types"]) if nt
+            ]
+        if req_clean.get("display_node_type"):
+            req_clean["display_node_type"] = _normalize_expected_node_type(req_clean["display_node_type"])
+        if isinstance(req_clean.get("connections"), list):
+            new_conns = []
+            for c in req_clean["connections"]:
+                if not isinstance(c, dict):
+                    continue
+                c2 = dict(c)
+                if c2.get("from_type"):
+                    c2["from_type"] = _normalize_expected_node_type(c2["from_type"])
+                if c2.get("to_type"):
+                    c2["to_type"] = _normalize_expected_node_type(c2["to_type"])
+                new_conns.append(c2)
+            req_clean["connections"] = new_conns
+        if isinstance(req_clean.get("params"), list):
+            new_params = []
+            for p in req_clean["params"]:
+                if not isinstance(p, dict):
+                    continue
+                p2 = dict(p)
+                if p2.get("node_type"):
+                    p2["node_type"] = _normalize_expected_node_type(p2["node_type"])
+                new_params.append(p2)
+            req_clean["params"] = new_params
+        out["required"] = req_clean
+
+    adj = out.get("adjustable")
+    if isinstance(adj, list):
+        new_adj = []
+        for a in adj:
+            if not isinstance(a, dict):
+                continue
+            a2 = dict(a)
+            if a2.get("node_type"):
+                a2["node_type"] = _normalize_expected_node_type(a2["node_type"])
+            new_adj.append(a2)
+        out["adjustable"] = new_adj
+
+    ctp = out.get("check_target_parm")
+    if isinstance(ctp, dict) and ctp.get("node_type"):
+        ctp2 = dict(ctp)
+        ctp2["node_type"] = _normalize_expected_node_type(ctp2["node_type"])
+        out["check_target_parm"] = ctp2
+
+    # Drop completely empty placeholder shells that carry zero verifiable assertions
+    req_d = out.get("required") if isinstance(out.get("required"), dict) else {}
+    has_req = bool(
+        req_d.get("node_types")
+        or req_d.get("connections")
+        or req_d.get("display_node_type")
+        or req_d.get("params")
+        or req_d.get("network_path")
+        or req_d.get("network_path_contains")
+        or req_d.get("pwd_contains")
+    )
+    has_adj = isinstance(out.get("adjustable"), list) and len(out["adjustable"]) > 0
+    if not has_req and not has_adj:
+        return {}
+    return out
+
+
 def _sanitize_steps(
     steps: list[GuideStep],
     frames: list[ExtractedFrame],
@@ -629,6 +774,22 @@ def _sanitize_steps(
     cleaned: list[GuideStep] = []
 
     for step in steps:
+        # 0. Clean leaked reviewer audit logs, unify terms, and sanitize expected_state node_types
+        step.title = _clean_user_text(step.title) or step.title
+        step.instruction = _clean_user_text(step.instruction) or step.instruction
+        if step.goal:
+            step.goal = _clean_user_text(step.goal)
+        if step.principle:
+            step.principle = _clean_user_text(step.principle)
+        if step.reason:
+            step.reason = _clean_user_text(step.reason)
+        for p in step.params or []:
+            if p.note:
+                p.note = _clean_user_text(p.note)
+            if p.value:
+                p.value = _REVIEW_LOG_LEAK_RE.sub("", p.value).strip()
+        step.expected_state = _sanitize_expected_state(step.expected_state)
+
         # 1. Align frame_file and timestamp_sec
         matched = frame_by_path.get(step.frame_file)
         if matched is None:

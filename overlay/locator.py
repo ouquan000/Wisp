@@ -7,6 +7,7 @@ OpenCV icon template matching in ~20ms. All software layout hints come from prof
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import sys
 import time
@@ -148,27 +149,28 @@ def get_window_visible_rect(hwnd: int) -> tuple[int, int, int, int] | None:
 
 
 def get_wisp_window_rects() -> list[tuple[int, int, int, int]]:
-    """Return screen rects of all visible Wisp-owned windows so captures never self-OCR Wisp UI."""
+    """Return screen rects of visible windows owned strictly by THIS Wisp process PID.
+
+    Never matches arbitrary external browser/editor windows whose title happens to contain 'Wisp'.
+    """
     if sys.platform != "win32":
         return []
     user32 = ctypes.windll.user32
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    own_pid = os.getpid()
     rects: list[tuple[int, int, int, int]] = []
 
     def _cb(hwnd: int, _lparam: int) -> bool:
         try:
             if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
                 return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+            if int(pid.value) != own_pid:
                 return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            low = (buf.value or "").lower()
-            if "wisp" in low:
-                r = get_window_visible_rect(int(hwnd))
-                if r is not None:
-                    rects.append(r)
+            r = get_window_visible_rect(int(hwnd))
+            if r is not None:
+                rects.append(r)
         except Exception:
             pass
         return True
@@ -178,6 +180,97 @@ def get_wisp_window_rects() -> list[tuple[int, int, int, int]]:
     except Exception:
         pass
     return rects
+
+
+def get_cursor_pos() -> tuple[int, int] | None:
+    """Return current physical mouse cursor position (x, y) on Windows, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        pt = wintypes.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        pass
+    return None
+
+
+def resolve_panel_rect_phys(
+    panel_hint: str,
+    win_rect: tuple[int, int, int, int],
+    ui_anchors: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Resolve the physical screen rectangle of a named panel, preferring native bridge anchors."""
+    hint = (panel_hint or "").strip().lower()
+    if not hint:
+        return None
+
+    # 1. Native bridge pane rects (exact physical bounds from Houdini HOM)
+    if isinstance(ui_anchors, dict):
+        panes = ui_anchors.get("panes") or []
+        want_types: tuple[str, ...] = ()
+        if any(k in hint for k in ("scene", "视口", "viewport")):
+            want_types = ("sceneviewer",)
+        elif any(k in hint for k in ("network", "节点", "网络")):
+            want_types = ("networkeditor",)
+        elif any(k in hint for k in ("param", "parm", "参数")):
+            want_types = ("parm",)
+
+        if want_types:
+            candidates = [
+                p
+                for p in panes
+                if isinstance(p, dict)
+                and str(p.get("type") or "").strip().lower() in want_types
+                and isinstance(p.get("rect_physical"), (list, tuple))
+                and len(p["rect_physical"]) == 4
+            ]
+            if candidates:
+                chosen = next((p for p in candidates if p.get("is_current")), candidates[0])
+                x1, y1, x2, y2 = (int(v) for v in chosen["rect_physical"])
+                if x2 > x1 + 20 and y2 > y1 + 20:
+                    return (x1, y1, x2, y2)
+
+    # 2. Fallback to profile panel_rois / _choose_local_roi
+    panel_rois = (profile or {}).get("panel_rois") or {}
+    wx1, wy1, wx2, wy2 = win_rect
+    ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
+    if isinstance(panel_rois, dict):
+        for rk, rv in panel_rois.items():
+            rkl = str(rk).lower()
+            if (rkl == hint or rkl in hint or hint in rkl) and isinstance(rv, (list, tuple)) and len(rv) == 4:
+                return (
+                    int(round(wx1 + float(rv[0]) * ww)),
+                    int(round(wy1 + float(rv[1]) * wh)),
+                    int(round(wx1 + float(rv[2]) * ww)),
+                    int(round(wy1 + float(rv[3]) * wh)),
+                )
+    if any(k in hint for k in ("scene", "视口", "network", "节点", "param", "参数", "shelf", "工具架")):
+        return _choose_local_roi(win_rect, panel_hint, profile)
+    return None
+
+
+def is_cursor_in_expected_panel(
+    panel_hint: str,
+    win_rect: tuple[int, int, int, int],
+    *,
+    ui_anchors: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    cursor_pos: tuple[int, int] | None = None,
+) -> bool:
+    """Return True if the mouse cursor lies inside the expected panel rect (when panel_hint is known)."""
+    if not (panel_hint or "").strip():
+        return True
+    pos = cursor_pos if cursor_pos is not None else get_cursor_pos()
+    if pos is None:
+        return True
+    rect = resolve_panel_rect_phys(panel_hint, win_rect, ui_anchors=ui_anchors, profile=profile)
+    if rect is None:
+        return True
+    x1, y1, x2, y2 = rect
+    # Allow slight 8px border tolerance
+    return (x1 - 8) <= pos[0] <= (x2 + 8) and (y1 - 8) <= pos[1] <= (y2 + 8)
 
 
 def is_target_window_foreground(profile: dict[str, Any] | None) -> bool:
@@ -433,6 +526,9 @@ def _choose_local_roi(
     elif any(k in hint for k in ("菜单", "menu", "顶部")):
         # Strictly left half of the top menu bar to avoid tabs below or workspace tabs on the right
         box = [0.0, 0.0, 0.45, 0.06]
+    elif any(k in hint for k in ("shelf", "工具架")):
+        # Left half of top shelf bar first so 1:1 OCR never downscales tiny shelf labels to blur
+        box = [0.0, 0.025, 0.52, 0.115]
     elif any(k in hint for k in ("scene_view", "scene view", "视口")):
         box = [0.0, 0.10, 0.68, 0.90]
     elif any(k in hint for k in ("network", "节点")):
@@ -527,6 +623,36 @@ def _run_ocr_search(
     return best_hit
 
 
+def _expand_shelf_icon_rect(
+    text_rect: tuple[int, int, int, int],
+    win_rect: tuple[int, int, int, int],
+    dpi_scale: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """Expand a top-shelf OCR text box upward so the highlight encloses both 3D icon and text label."""
+    x1, y1, x2, y2 = text_rect
+    scale = max(1.0, float(dpi_scale or 1.0))
+    icon_h = int(round(36 * scale))
+    pad_x = int(round(4 * scale))
+    wy1 = int(win_rect[1])
+    return (max(int(win_rect[0]), x1 - pad_x), max(wy1, y1 - icon_h), min(int(win_rect[2]), x2 + pad_x), y2 + 2)
+
+
+def _expand_param_input_rect(
+    label_rect: tuple[int, int, int, int],
+    roi_rect: tuple[int, int, int, int],
+    dpi_scale: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """Extend a parameter label box to the right so it also encompasses the adjacent value input field."""
+    x1, y1, x2, y2 = label_rect
+    rx2 = int(roi_rect[2])
+    scale = max(1.0, float(dpi_scale or 1.0))
+    # Extend rightward by ~180px * dpi (bounded by panel right edge) to cover numeric/vector fields
+    ext_x2 = min(rx2 - 6, max(x2 + int(round(90 * scale)), x2 + int(round(160 * scale))))
+    if ext_x2 > x2 + 12:
+        return (x1, y1 - 2, ext_x2, y2 + 2)
+    return label_rect
+
+
 def locate_progressive_target(
     ui_path: list[str],
     panel_hint: str = "",
@@ -534,6 +660,10 @@ def locate_progressive_target(
     win_rect: tuple[int, int, int, int] | None = None,
     explicit_roi: tuple[int, int, int, int] | None = None,
     folder_chain: list[dict[str, Any]] | None = None,
+    *,
+    is_shelf_button: bool = False,
+    expand_param_input: bool = False,
+    dpi_scale: float = 1.0,
 ) -> LocateHit | None:
     """Locate a UI target via strict ordered progressive relay (never flattens multi-level paths).
 
@@ -598,7 +728,8 @@ def locate_progressive_target(
 
     hint_low = (panel_hint or "").lower()
     is_menu_hint = any(k in hint_low for k in ("菜单", "menu", "顶部"))
-    root_is_menu = is_menu_hint or _looks_like_menu_root(clean_path[0])
+    is_shelf_hint = is_shelf_button or any(k in hint_low for k in ("shelf", "工具架"))
+    root_is_menu = (not is_shelf_hint) and (is_menu_hint or _looks_like_menu_root(clean_path[0]))
     strict_menu_roi = _choose_local_roi(win_rect, "menu", profile)
     dropdown_roi = _choose_menu_dropdown_roi(win_rect)
 
@@ -609,6 +740,60 @@ def locate_progressive_target(
         if roi not in grab_cache:
             grab_cache[roi] = _grab_region_bgr(roi)
         return grab_cache[roi]
+
+    # --- Rule 2-Shelf: 1:1 split shelf OCR (left half -> right half) + upward expansion to cover icon ---
+    if is_shelf_hint and clean_path:
+        wx1, wy1, wx2, wy2 = win_rect
+        ww, wh = max(1, wx2 - wx1), max(1, wy2 - wy1)
+        shelf_y1 = int(round(wy1 + 0.022 * wh))
+        shelf_y2 = int(round(wy1 + 0.125 * wh))
+        half_x = wx1 + int(round(0.52 * ww))
+        shelf_rois = [
+            (wx1, shelf_y1, half_x, shelf_y2),
+            (wx1 + int(round(0.46 * ww)), shelf_y1, wx2, shelf_y2),
+        ]
+        leaf = clean_path[-1]
+        leaf_variants = _build_query_variants(leaf)
+        for s_roi in shelf_rois:
+            bgr_s, orig_s = _get_grab(s_roi)
+            hit_s = _run_ocr_search(
+                bgr_s,
+                orig_s,
+                leaf_variants,
+                max_side=1400,
+                exact_preferred=(len(_clean_match_str(leaf)) <= 2),
+            )
+            if hit_s is not None:
+                rect, matched, score = hit_s
+                full_btn_rect = _expand_shelf_icon_rect(rect, win_rect, dpi_scale=dpi_scale)
+                return LocateHit(
+                    rect=full_btn_rect,
+                    matched_text=matched,
+                    score=score,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    method="ocr_local",
+                    relay_stage="target",
+                    relay_hint="",
+                )
+        # If leaf shelf button not found and a shelf tab parent exists (e.g. ["Create", "Sphere"]), highlight tab!
+        if len(clean_path) > 1:
+            parent_tab = clean_path[0]
+            p_variants = _build_query_variants(parent_tab)
+            for s_roi in shelf_rois:
+                bgr_s, orig_s = _get_grab(s_roi)
+                hit_p = _run_ocr_search(bgr_s, orig_s, p_variants, max_side=1400, exact_preferred=True)
+                if hit_p is not None:
+                    rect, matched, score = hit_p
+                    return LocateHit(
+                        rect=rect,
+                        matched_text=matched,
+                        score=score,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        method="ocr_local",
+                        relay_stage="expand_parent",
+                        relay_hint=f"请先点击顶部工具架页签「{parent_tab}」，再点击「{leaf}」",
+                    )
+        return None
 
     # --- Rule 2a: Search leaf target Lk ONLY ---
     leaf = clean_path[-1]
@@ -629,11 +814,13 @@ def locate_progressive_target(
             bgr_leaf,
             origin_leaf,
             leaf_variants,
-            max_side=820,
+            max_side=1200 if explicit_roi is not None else 960,
             exact_preferred=leaf_exact,
         )
         if hit is not None:
             rect, matched, score = hit
+            if expand_param_input:
+                rect = _expand_param_input_rect(rect, leaf_roi, dpi_scale=dpi_scale)
             return LocateHit(
                 rect=rect,
                 matched_text=matched,

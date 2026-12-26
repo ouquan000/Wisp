@@ -18,18 +18,18 @@ from core.model_settings import build_auth_headers, get_runtime_settings, redact
 from core.models import GuideStep
 from core.step_checker import StepCheckResult
 
-_TUTOR_SYSTEM_PROMPT = """你是 Wisp 的私人创意软件助教（面向零基础或进阶学习者，当前主要用于 Houdini 等软件）。
+_TUTOR_SYSTEM_PROMPT = """你是 Wisp 的私人创意软件助教（面向零基础学习者，当前主要用于 Houdini）。
 你会收到一份已经由本地检查器脱敏提取的「步骤最小差异报告（JSON）」。
-请用温和、鼓励、通俗大白话的中文向用户解释本次检查结果，严格遵守以下规则：
-1. 先肯定用户已经做对的有效操作（参考 passed_items）。
-2. 如果状态是 `reasonable_deviation`（合理数值偏差或合理替代节点），**绝对不要判错**，要明确告诉用户“不算错”，只客观解释和教程参考值的画面/手感区别以及可选微调方向。
-3. 如果存在 `wrong_connection`、`disconnected`、`missing_param` 或 `warning_or_error`，用一两句大白话说明这会对画面或几何造成什么影响，以及最直接的纠正步骤。
-4. 严禁虚构不存在的参数、路径或代码，不要堆砌晦涩术语。
+请用简洁直白、零废话的大白话中文反馈，严格遵守以下规则：
+1. **禁止叠甲和客套夸奖**：不要先花一整段夸奖“你已经成功创建了xxx，做得真棒”，直奔主题！
+2. **错误反馈优先一句话直给“当前值 → 目标值”**：如果有 `missing_param` / `wrong_connection` / `disconnected` / `warning_or_error`，`summary` 第一句必须直接点出差异（例如 `Scale Y：当前 0.4 → 目标 0.3` 或 `color1 输入口 0 未连线，需从 sphere1 连入`）。
+3. **合理自由调节绝不判错**：如果状态是 `reasonable_deviation`，明确说明“不算错”，只简短说明画面区别与可选微调方向。
+4. 严禁虚构不存在的参数、路径或代码；总字数控制在 60~120 字内。
 5. 只输出纯 JSON 对象，不要 Markdown 解释文字，字段固定为：
 {
-  "summary": "一两句话概括对在哪里、差在哪里",
-  "impact": "大白话解释这会对画面或原理产生什么影响",
-  "suggestion": "清晰、可立即照做的纠正或可选微调建议"
+  "summary": "一句话直给当前值与目标值的差异（或已对齐结论）",
+  "impact": "一句大白话说明对画面或节点计算的影响",
+  "suggestion": "一句可直接照做的修正动作"
 }"""
 
 
@@ -77,9 +77,13 @@ def _build_local_fallback(step: GuideStep, check_result: StepCheckResult) -> Tut
     issues = check_result.issues
     principle = (step.principle or step.reason or "").strip()
 
-    passed_part = f"已做对：{'；'.join(passed[:4])}。" if passed else ""
-    issue_msgs = [str(i.get("message") or "").strip() for i in issues if str(i.get("message") or "").strip()]
-    issue_part = "；".join(issue_msgs[:3])
+    passed_part = f"已达成：{'；'.join(passed[:3])}。" if passed else ""
+    concise_diffs = [
+        str(i.get("concise_diff") or i.get("message") or "").strip()
+        for i in issues
+        if isinstance(i, dict) and str(i.get("concise_diff") or i.get("message") or "").strip()
+    ]
+    issue_part = "；".join(concise_diffs[:2])
     issue_categories = {str(i.get("category") or "").strip() for i in issues if isinstance(i, dict)}
     bridge_issue = next(
         (i for i in issues if isinstance(i, dict) and i.get("category") == "bridge_unavailable"),
@@ -87,33 +91,33 @@ def _build_local_fallback(step: GuideStep, check_result: StepCheckResult) -> Tut
     )
 
     if status == "matched":
-        summary = passed_part or "本步所有必要条件均已满足。"
-        impact = principle or "当前节点连接与核心设置都符合预期，后续步骤可以顺利承接。"
-        suggestion = "做得很好，可以直接点击下一步继续操作。"
+        summary = passed_part or "本步必要条件已全部对齐。"
+        impact = principle or "当前节点连接与核心参数已就位，可直接承接下一步。"
+        suggestion = "可以进入下一步继续操作。"
     elif status == "reasonable_deviation":
-        summary = f"{passed_part}发现可自由调节差异（不算错）：{issue_part}".strip()
-        impact = principle or "必要结构完全正确，数值或替代节点的差异只会带来风格/强度的不同，不会破坏流程。"
-        suggestion = "如果当前视口效果是你喜欢的，直接继续下一步即可；如果想更贴近教程效果，再参考数值微调。"
+        summary = f"必要条件已通过，存在合理微调（不算错）：{issue_part}".strip()
+        impact = principle or "核心结构正确，数值或替代方案差异只影响风格手感，不破坏后续流程。"
+        suggestion = "若当前画面满意可直接下一步；想贴近教程再按参考值微调。"
     elif "empty_scene" in issue_categories:
-        summary = issue_part or "当前 Houdini 场景为空，尚未创建本步所需的节点。"
-        impact = principle or "当前网络中还没有任何节点，因此本步的建模、连线或参数效果尚未建立。"
-        suggestion = "当前场景为空，请先按步骤提示在网络视图按 Tab 或通过工具架创建所需节点，再点击「检查这一步」。"
+        summary = "当前场景为空，尚未创建本步所需节点。"
+        impact = principle or "节点尚未建立，画面暂无对应几何或效果。"
+        suggestion = "请先按步骤提示创建对应节点，再点「检查这一步」。"
     elif status == "wrong_connection":
-        summary = f"{passed_part}连线存在错接：{issue_part}".strip()
-        impact = "接错上游节点或插错输入端口会让当前节点拿到错误的数据，导致造型异常或结果不对。"
-        suggestion = "请断开错误连线，按步骤提示将对应节点接入正确的输入口后再点「检查这一步」。"
+        summary = issue_part or "连线接错了源节点或输入口。"
+        impact = "接错端口会让下游节点收到错误数据，导致造型异常。"
+        suggestion = "请改接到提示的正确输入口后再点「检查这一步」。"
     elif status == "disconnected":
-        summary = f"{passed_part}节点链路尚未接通：{issue_part}".strip()
-        impact = "输入口悬空时下游节点收不到上游几何或点数据，视口可能为空或无变化。"
-        suggestion = "请把缺失的节点创建出来并接上对应输入口，再点击「检查这一步」。"
+        summary = issue_part or "上下游节点尚未连线。"
+        impact = "输入口悬空时下游节点拿不到上游几何，视口不会显示预期变化。"
+        suggestion = "请把缺失节点连到对应输入口后再点「检查这一步」。"
     elif status == "missing_param":
-        summary = f"{passed_part}缺少必要设置：{issue_part}".strip()
-        impact = principle or "缺少这项必要参数或蓝灯切换，当前步骤的核心效果可能不会生效或视口看不到变化。"
-        suggestion = "请在参数面板或节点旗标中补齐上述必要项后，再次点击「检查这一步」。"
+        summary = issue_part or "存在未对齐的必要参数或蓝灯。"
+        impact = principle or "该必要项未对齐时，当前步骤的核心效果不会在视口生效。"
+        suggestion = "请按上面标出的目标值改好（或切对蓝灯），再点「检查这一步」。"
     elif status == "warning_or_error":
-        summary = f"{passed_part}节点出现报错或警告：{issue_part}".strip()
-        impact = "报错或警告可能导致节点计算失败，后续节点也无法正常显示。"
-        suggestion = "请先查看该节点红/黄叹号提示，检查上游输入和参数类型，修复后再点检查。"
+        summary = issue_part or "节点出现报错或警告。"
+        impact = "节点报错会导致计算中断，下游节点无法正常显示。"
+        suggestion = "请先检查节点上游连线与参数类型，消除红/黄叹号后再点检查。"
     else:
         if "no_expected_state" in issue_categories:
             summary = issue_part or "当前步骤没有可自动核验的结构化预期，仅作操作参考。"

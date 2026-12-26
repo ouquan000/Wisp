@@ -404,11 +404,11 @@ class TestRunnerNoAutoAdvanceAndCheckLoop(unittest.TestCase):
 
         ctrl._on_expected_hotkey_pressed()
 
-        # Must stay on step 0 and schedule NO delayed auto-advance timer!
+        # Must stay on step 0, schedule NO auto-advance, and NEVER flash green success on hotkey clue alone!
         self.assertEqual(ctrl.step_idx, 0)
         delayed_calls = [c for c in ctrl.root.after_calls if c[0] > 0]
         self.assertEqual(delayed_calls, [], "Hotkey press must NOT schedule auto-advance timer")
-        self.assertEqual(len(ctrl.canvas.flashes), 1)
+        self.assertEqual(len(ctrl.canvas.flashes), 0)
         self.assertTrue(any("Alt+K" in msg for msg, _ in ctrl.hud.statuses))
 
     def test_check_current_step_runs_checker_and_updates_hud_feedback(self) -> None:

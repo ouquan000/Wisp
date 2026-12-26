@@ -389,7 +389,10 @@ def review_and_enrich_guide(
    - `patches`：针对现有某一步（按 `index` 指定），补全缺失或标为“未看清”的参数项；如果关键疑问已解决，把 `needs_review` 改为 `false`；如果补拍帧比原图更清晰，可以把 `frame_file` 换成补拍帧路径（必须原样取自下方提供的 `frames/fix_...jpg`）。
    - `remove_indices`：只填入**明显重复**的多余步骤编号（例如分段交界处同一秒写了两条几乎一样的操作）。没有重复就填 `[]`。
    - `add_steps`：只有当完整字幕中老师明明教了**重要实操步骤或关键知识点**、而初稿完全漏掉时才补充；不要为了凑数强行加步。没有遗漏就填 `[]`。
-3. **`ocr_text` 合规**：新增或修改步骤若 `action_type` 为 `"ocr_text"`，`target` 必须是真实存在的单个界面短词，严禁斜杠拼接。
+3. **`ocr_text` 合规与正文纯净**：
+   - 新增或修改步骤若 `action_type` 为 `"ocr_text"`，`target` 必须是真实存在的单个界面短词，严禁斜杠拼接。
+   - **严禁把审稿口吻、补拍时间点或校验日志写入步骤正文 `instruction` 或参数 `note`**（例如禁止出现“数值校正：09:53 视口显示…”“补拍特写确认”“15:10 画面中可直接看到”等后台日志）；内部质检说明只写进顶层 `coverage_note` 或 `remaining_issues`。
+   - 严禁输出 `instruction_append`。
 4. **只输出纯 JSON 对象**，结构如下：
 {
   "score": 92,
@@ -398,11 +401,10 @@ def review_and_enrich_guide(
   "patches": [
     {
       "index": 11,
-      "params": [{"name": "分散", "value": "2.5", "note": "从补拍帧读取"}],
+      "params": [{"name": "分散", "value": "2.5", "note": "可按视觉密度微调"}],
       "needs_review": false,
       "review_note": "",
-      "frame_file": "frames/fix_01_02m35s.jpg",
-      "instruction_append": ""
+      "frame_file": "frames/fix_01_02m35s.jpg"
     }
   ],
   "add_steps": [
@@ -575,11 +577,8 @@ def review_and_enrich_guide(
             step.frame_file = new_ff
             changed = True
 
-        append_txt = str(patch.get("instruction_append") or "").strip()
-        if append_txt and append_txt not in step.instruction:
-            step.instruction = (step.instruction + " " + append_txt).strip()
-            changed = True
-
+        # NEVER append internal reviewer audit commentary into user-facing step.instruction
+        # (direct root cause of review-log leakage in 013/014-A). Keep internal note in review_note only if flagged.
         if changed:
             patched_count += 1
 

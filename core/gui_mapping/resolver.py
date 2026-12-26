@@ -111,6 +111,7 @@ def resolve_target_spec(step: Any, profile: dict[str, Any] | None) -> TargetSpec
     queries = [q for q in (_norm(target_raw), _norm(leaf_raw), _norm(title_raw)) if q]
     panel_norm = _norm(panel_raw)
 
+    action_type = str(getattr(step, "action_type", "") or "").strip().lower()
     entries = (profile or {}).get("ui_targets") or []
     best_entry: dict[str, Any] | None = None
     best_score = 0
@@ -124,24 +125,38 @@ def resolve_target_spec(step: Any, profile: dict[str, Any] | None) -> TargetSpec
         all_names = [_norm(tid), _norm(cname), *[_norm(a) for a in aliases]]
         all_names = [n for n in all_names if n]
 
+        entry_panel = _norm(str(entry.get("panel") or ""))
+        panel_matches = (
+            not panel_norm
+            or not entry_panel
+            or panel_norm == entry_panel
+            or panel_norm in entry_panel
+            or entry_panel in panel_norm
+        )
+
+        # Prevent cross-panel hijacking (e.g. 'Uniform Scale' in Parameters hijacked to left toolbar 'Scale')
+        if panel_norm and entry_panel and not panel_matches:
+            continue
+
         score = 0
-        # Exact match against target or leaf gets highest score
+        # Exact match against target or leaf gets highest score; disallow loose substring match on ocr_text steps
         for q_idx, q in enumerate(queries):
             weight = 100 if q_idx < 2 else 60
             for n in all_names:
                 if q == n:
                     score = max(score, weight)
-                elif len(n) >= 3 and len(q) >= 3 and (n in q or q in n):
+                elif (
+                    action_type == "icon"
+                    and len(n) >= 3
+                    and len(q) >= 3
+                    and (n in q or q in n)
+                ):
                     score = max(score, weight - 25)
         if score <= 0:
             continue
 
-        entry_panel = _norm(str(entry.get("panel") or ""))
-        if panel_norm and entry_panel:
-            if panel_norm == entry_panel or panel_norm in entry_panel or entry_panel in panel_norm:
-                score += 15
-            else:
-                score -= 10
+        if panel_norm and entry_panel and panel_matches:
+            score += 15
 
         if score > best_score:
             best_score = score
@@ -1143,3 +1158,188 @@ def resolve_gui_target(
         shortcut_fallback=spec.shortcut_fallback,
         telemetry={"slots_detected": len(slots)},
     )
+
+
+def _match_network_node(nodes: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+    """Find a Houdini network node by exact name, base_type/alias, or prefix."""
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    alias_map = {"transform": "xform", "geometry": "geo"}
+    q_canon = alias_map.get(q, q)
+
+    for n in nodes:
+        if str(n.get("name") or "").strip().lower() == q:
+            return n
+    for n in nodes:
+        bt = str(n.get("base_type") or n.get("type") or "").split("::", 1)[0].strip().lower()
+        if bt in (q, q_canon):
+            return n
+    for n in nodes:
+        name_l = str(n.get("name") or "").strip().lower()
+        if name_l and (q in name_l or name_l.startswith(q_canon)):
+            return n
+    return None
+
+
+def resolve_houdini_network_target(
+    step: Any,
+    ui_anchors: dict[str, Any] | None,
+) -> GuiLocateOutcome | None:
+    """L0 HOM pixel-accurate locator for movable Houdini network nodes, display flags, and ports.
+
+    Returns None when the step is not a Network View dynamic target or bridge data is absent.
+    Enforces strict inner-canvas visibility clipping so off-canvas nodes prompt 'press H' instead of
+    drawing outside the Network View.
+    """
+    if not isinstance(ui_anchors, dict):
+        return None
+    ne = ui_anchors.get("network_editor")
+    if not isinstance(ne, dict) or not ne.get("present"):
+        return None
+
+    nodes = ne.get("nodes") or []
+    canvas_rect_raw = ne.get("canvas_rect_physical") or ne.get("pane_rect_physical")
+    canvas_rect = (
+        tuple(int(v) for v in canvas_rect_raw)
+        if isinstance(canvas_rect_raw, (list, tuple)) and len(canvas_rect_raw) == 4
+        else None
+    )
+
+    panel_low = str(getattr(step, "panel", "") or "").strip().lower()
+    target_raw = str(getattr(step, "target", "") or "").strip()
+    title_raw = str(getattr(step, "title", "") or "").strip()
+    instr_raw = str(getattr(step, "instruction", "") or "").strip()
+    combined = f"{target_raw} {title_raw} {instr_raw}".lower()
+    exp = getattr(step, "expected_state", None)
+    req = exp.get("required") if isinstance(exp, dict) and isinstance(exp.get("required"), dict) else {}
+
+    is_network_panel = any(k in panel_low for k in ("network", "节点", "网络"))
+    wants_display_flag = any(k in combined for k in ("蓝灯", "display flag", "显示旗标", "显示标记"))
+    wants_connection = (
+        bool(req.get("connections"))
+        and any(k in combined for k in ("连接", "连线", "接入", "输出", "输入", "wire", "connect"))
+    )
+
+    if not is_network_panel and not wants_display_flag and not wants_connection:
+        return None
+
+    t0 = time.perf_counter()
+
+    # 1. Display Flag (blue pill on right side of node)
+    if wants_display_flag:
+        disp_type = str(req.get("display_node_type") or "").strip()
+        node = _match_network_node(nodes, disp_type) if disp_type else None
+        if node is None:
+            for nt in (req.get("node_types") or []):
+                node = _match_network_node(nodes, str(nt))
+                if node is not None:
+                    break
+        if node is None and target_raw:
+            node = _match_network_node(nodes, target_raw)
+        if node is not None:
+            if not node.get("in_canvas", True):
+                return GuiLocateOutcome(
+                    state="expand_parent",
+                    rect=canvas_rect,
+                    matched_text=f"{node.get('name', '节点')} (画布外)",
+                    confidence=1.0,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    method="gui_native_pane",
+                    relay_stage="expand_parent",
+                    relay_hint=f"目标节点「{node.get('name')}」当前在节点图视野外，请把鼠标移到节点图按 H 居中归位后再按 Alt+R",
+                    shortcut_fallback="H",
+                )
+            df_rect = node.get("display_flag_rect_physical") or node.get("rect_physical")
+            if isinstance(df_rect, (list, tuple)) and len(df_rect) == 4:
+                return GuiLocateOutcome(
+                    state="target_locked",
+                    rect=tuple(int(v) for v in df_rect),
+                    matched_text=f"{node.get('name')} 蓝灯",
+                    confidence=1.0,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    method="gui_native_pane",
+                    target_id=f"houdini.node.{node.get('name')}.display_flag",
+                )
+
+    # 2. Connection port guidance (highlight source output dot or target input dot)
+    if wants_connection:
+        conns = [c for c in (req.get("connections") or []) if isinstance(c, dict)]
+        if conns:
+            c0 = conns[0]
+            src_node = _match_network_node(nodes, str(c0.get("from_type") or ""))
+            dst_node = _match_network_node(nodes, str(c0.get("to_type") or ""))
+            to_idx = int(c0.get("to_input", 0) or 0)
+            target_node = dst_node or src_node
+            if target_node is not None:
+                if not target_node.get("in_canvas", True):
+                    return GuiLocateOutcome(
+                        state="expand_parent",
+                        rect=canvas_rect,
+                        matched_text=f"{target_node.get('name')} (画布外)",
+                        confidence=1.0,
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+                        method="gui_native_pane",
+                        relay_stage="expand_parent",
+                        relay_hint="待连线节点当前在画布外，请在节点图按 H 居中显示后再按 Alt+R",
+                        shortcut_fallback="H",
+                    )
+                # Prefer target input port dot if dst exists, else source output port dot
+                port_rect = None
+                label = ""
+                if dst_node is not None:
+                    in_ports = dst_node.get("input_port_rects_physical") or []
+                    if in_ports:
+                        port_rect = in_ports[min(to_idx, len(in_ports) - 1)]
+                        src_label = src_node.get("name") if src_node is not None else str(c0.get("from_type") or "上游")
+                        label = f"把 {src_label} 底部连到 {dst_node.get('name')} 顶部输入口"
+                elif src_node is not None:
+                    out_ports = src_node.get("output_port_rects_physical") or []
+                    if out_ports:
+                        port_rect = out_ports[0]
+                        label = f"从 {src_node.get('name')} 底部输出口拉线"
+                if isinstance(port_rect, (list, tuple)) and len(port_rect) == 4:
+                    return GuiLocateOutcome(
+                        state="target_locked",
+                        rect=tuple(int(v) for v in port_rect),
+                        matched_text=label,
+                        confidence=1.0,
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+                        method="gui_native_pane",
+                        target_id="houdini.node.port",
+                    )
+
+    # 3. Direct movable node highlight (e.g. double-click sphere_object1, select color1)
+    if is_network_panel and nodes:
+        node = _match_network_node(nodes, target_raw)
+        if node is None:
+            for nt in (req.get("node_types") or []):
+                node = _match_network_node(nodes, str(nt))
+                if node is not None:
+                    break
+        if node is not None:
+            if not node.get("in_canvas", True):
+                return GuiLocateOutcome(
+                    state="expand_parent",
+                    rect=canvas_rect,
+                    matched_text=f"{node.get('name')} (画布外)",
+                    confidence=1.0,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    method="gui_native_pane",
+                    relay_stage="expand_parent",
+                    relay_hint=f"节点「{node.get('name')}」已移出可见画布，请在节点图按 H 归位后重试",
+                    shortcut_fallback="H",
+                )
+            nrect = node.get("rect_physical")
+            if isinstance(nrect, (list, tuple)) and len(nrect) == 4:
+                return GuiLocateOutcome(
+                    state="target_locked",
+                    rect=tuple(int(v) for v in nrect),
+                    matched_text=str(node.get("name") or target_raw),
+                    confidence=1.0,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+                    method="gui_native_pane",
+                    target_id=f"houdini.node.{node.get('name')}",
+                )
+
+    return None
