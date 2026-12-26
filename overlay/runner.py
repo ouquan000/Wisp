@@ -25,6 +25,7 @@ from core.frame_ocr import get_ocr_engine
 from core.gui_mapping.resolver import (
     LayoutSignature,
     resolve_gui_target,
+    resolve_houdini_network_target,
     resolve_target_spec,
     save_manual_calibration,
 )
@@ -39,9 +40,11 @@ from overlay.locator import (
     enable_dpi_awareness,
     find_target_window,
     get_wisp_window_rects,
+    is_cursor_in_expected_panel,
     is_target_window_foreground,
     locate_icon_on_screen,
     locate_progressive_target,
+    resolve_panel_rect_phys,
     split_ui_path,
 )
 
@@ -67,6 +70,34 @@ def _try_load_check_pipeline():
         return check_step, explain_check_result
     except Exception:
         return None, None
+
+
+def _try_load_chat_fn():
+    try:
+        from core.tutor_chat import ask_tutor_chat
+
+        return ask_tutor_chat
+    except Exception:
+        return None
+
+
+_SHELF_CREATE_TARGETS = frozenset({"sphere", "box", "torus", "grid", "tube", "circle", "curve", "line", "platonic"})
+
+
+def _is_shelf_button_step(step: GuideStep, ui_path: list[str]) -> bool:
+    panel_low = str(getattr(step, "panel", "") or "").strip().lower()
+    if any(k in panel_low for k in ("shelf", "工具架")):
+        return True
+    title_instr = f"{getattr(step, 'title', '')} {getattr(step, 'instruction', '')}".lower()
+    leaf = (ui_path[-1] if ui_path else str(getattr(step, "target", "") or "")).strip().lower()
+    if any(k in title_instr for k in ("工具架", "shelf", "create")) and leaf in _SHELF_CREATE_TARGETS:
+        return True
+    return False
+
+
+def _is_param_panel_step(step: GuideStep) -> bool:
+    panel_low = str(getattr(step, "panel", "") or "").strip().lower()
+    return any(k in panel_low for k in ("param", "parm", "参数"))
 
 
 def _format_keycap_parts(combo_str: str) -> list[str]:
@@ -236,6 +267,12 @@ class WispOverlayController:
         self._verified_target: dict[str, Any] | None = None
         self._last_ui_anchors: dict[str, Any] | None = None
         self._last_strip_context: dict[str, Any] | None = None
+        self._last_check_result: Any | None = None
+        self._last_locate_state: str = "idle"
+        self._last_heartbeat_sig: tuple[int, str, tuple[str, ...]] | None = None
+        self._chat_history: list[dict[str, str]] = []
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
 
         pid_low = str(profile.get("id") or "").strip().lower()
         self._is_houdini = "houdini" in pid_low
@@ -271,6 +308,8 @@ class WispOverlayController:
                 hud_kwargs["on_manual_mark"] = self.start_manual_mark
             if "on_manual_confirm" in sig.parameters:
                 hud_kwargs["on_manual_confirm"] = self.manual_confirm_step
+            if "on_ask_tutor" in sig.parameters:
+                hud_kwargs["on_ask_tutor"] = self.ask_tutor
             if "dock_hint" in sig.parameters:
                 hud_kwargs["dock_hint"] = dock_hint
         except Exception:
@@ -285,7 +324,7 @@ class WispOverlayController:
             on_spotlight=lambda on: self._ui_call(lambda: self.set_spotlight(on)),
             on_quit=lambda: self._ui_call(self.quit),
             on_check_step=lambda: self._ui_call(self.check_current_step),
-            can_trigger_step_hotkey=lambda: is_target_window_foreground(self.profile),
+            can_trigger_step_hotkey=self._can_trigger_step_hotkey,
         )
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
 
@@ -297,18 +336,54 @@ class WispOverlayController:
         except Exception:
             pass
 
+    def _can_trigger_step_hotkey(self) -> bool:
+        """Require BOTH target app foreground AND mouse cursor inside expected panel (when specified)."""
+        if not is_target_window_foreground(self.profile):
+            return False
+        step = self.current_step
+        panel_hint = str(getattr(step, "panel", "") or "").strip()
+        if not panel_hint:
+            return True
+        win = find_target_window(self.profile)
+        if not win.matched_app:
+            return False
+        in_panel = is_cursor_in_expected_panel(
+            panel_hint,
+            win.rect,
+            ui_anchors=self._last_ui_anchors,
+            profile=self.profile,
+        )
+        if not in_panel:
+            self._ui_call(
+                lambda p=panel_hint: self.hud.set_status(
+                    f"△ 请先把鼠标移到「{p}」面板内再按快捷键（在错误面板按下不会生效）",
+                    color="#E5A93C",
+                )
+            )
+            return False
+        return True
+
     def start(self) -> None:
         # Warm up RapidOCR in background so first ocr_text step is ~120ms instead of cold start
         threading.Thread(target=get_ocr_engine, name="WispOcrWarmup", daemon=True).start()
         self.canvas.start()
         self.hotkeys.start()
         self._activate_step()
+        if self._is_houdini and self._mcp_client is not None:
+            self._heartbeat_stop.clear()
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="WispBridgeHeartbeat",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
         self.root.mainloop()
 
     def quit(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._heartbeat_stop.set()
         self.hotkeys.stop()
         self.canvas.clear()
         self.canvas.stop()
@@ -396,6 +471,7 @@ class WispOverlayController:
             self._set_locate_feedback("not_found", "当前步骤为快捷键/画面参考步，无独立聚光目标")
 
     def _set_locate_feedback(self, state: str, message: str, *, show_manual_mark: bool = False, color: str | None = None) -> None:
+        self._last_locate_state = str(state or "").strip().lower()
         if hasattr(self.hud, "set_locate_state"):
             try:
                 self.hud.set_locate_state(state, message, show_manual_mark=show_manual_mark)
@@ -561,20 +637,147 @@ class WispOverlayController:
             except Exception:
                 pass
 
+    def _is_houdini_bridge_enabled(self) -> bool:
+        return bool(getattr(self, "_is_houdini", False) or getattr(self, "_mcp_client", None) is not None)
+
     def _on_expected_hotkey_pressed(self) -> None:
         step = self.current_step
-        self.canvas.flash_success(0.45)
+        exp = step.expected_state if isinstance(step.expected_state, dict) else {}
+        req = exp.get("required") if isinstance(exp.get("required"), dict) else {}
+        has_verifiable = bool(
+            req.get("node_types")
+            or req.get("connections")
+            or req.get("display_node_type")
+            or req.get("params")
+            or req.get("network_path")
+            or req.get("network_path_contains")
+            or exp.get("adjustable")
+        )
         if step.action_type == "hotkey":
-            # Hotkey press != step completion: never auto-advance; prompt user to verify or advance manually
-            self.hud.set_status(
-                f"✓ 已检测到快捷键 {step.target}（按键不代表已完成），核对结果后点「检查这一步」(Alt+K) 或按 Alt+→ 下一步",
-                color="#68D391",
-            )
+            # Hotkey press is ONLY a clue, NEVER step completion!
+            if has_verifiable and self._mcp_client is not None:
+                self.hud.set_status(
+                    f"◌ 已检测到快捷键 {step.target}（仅作线索），正在核验 Houdini 状态是否生效...",
+                    color="#90CDF4",
+                )
+                step_idx_snap = self.step_idx
+                self.root.after(
+                    450,
+                    lambda idx=step_idx_snap: self._verify_hotkey_effect(idx),
+                )
+            else:
+                self.hud.set_status(
+                    f"◌ 已检测到按键 {step.target}（仅作线索，未确认完成），请核对画面后按 Alt+K 检查或 Alt+→ 下一步",
+                    color="#E5B567",
+                )
         elif step.action_type == "quick_search":
             self.hud.set_status(
-                f"✓ 搜索框已唤出！直接 Ctrl+V 粘贴「{step.target}」回车，完成后点「检查这一步」(Alt+K) 或按 Alt+→ 下一步",
-                color="#68D391",
+                f"◌ 已检测到唤出键！请粘贴「{step.target}」并回车放置在节点图里，完成后点「检查这一步」(Alt+K)",
+                color="#90CDF4",
             )
+
+    def _verify_hotkey_effect(self, expected_step_idx: int) -> None:
+        """Verify actual Houdini state after a hotkey clue; never pass if software state didn't change."""
+        if self._shutting_down or self.step_idx != expected_step_idx:
+            return
+        self.check_current_step(silent_on_pending=False, use_ai=False, triggered_by_hotkey=True)
+
+    def _heartbeat_loop(self) -> None:
+        """Lightweight 0.9s text-only heartbeat polling (zero screenshots, zero LLM calls).
+
+        Refreshes parameter/node highlight when user switches selected node or container `pwd`,
+        and re-checks an unresolved step when `scene_rev` advances.
+        """
+        while not self._shutting_down and not self._heartbeat_stop.wait(0.9):
+            client = self._mcp_client
+            if client is None or not hasattr(client, "heartbeat"):
+                continue
+            try:
+                hb = client.heartbeat()
+            except Exception:
+                continue
+            if not isinstance(hb, dict) or not hb.get("ok"):
+                continue
+            rev = int(hb.get("scene_rev", 0) or 0)
+            pwd = str(hb.get("pwd") or "")
+            sel = tuple(str(x) for x in (hb.get("selected_paths") or []))
+            sig = (rev, pwd, sel)
+            prev = self._last_heartbeat_sig
+            self._last_heartbeat_sig = sig
+            if prev is None or sig == prev:
+                continue
+
+            prev_rev, prev_pwd, prev_sel = prev
+            sel_or_pwd_changed = (pwd != prev_pwd) or (sel != prev_sel)
+            rev_changed = rev != prev_rev
+
+            def _react() -> None:
+                if self._shutting_down:
+                    return
+                step = self.current_step
+                # 1. Node selection or container changed -> auto-rescan hidden/parent-relay targets!
+                if sel_or_pwd_changed and step.action_type in ("ocr_text", "icon", "hint"):
+                    if (
+                        self._last_locate_state in ("not_visible", "target_not_visible", "not_found", "expand_parent")
+                        or _is_param_panel_step(step)
+                    ):
+                        self.relocate_current()
+
+                # 2. Scene state mutated -> auto-recheck if previous check had an unresolved issue
+                if rev_changed or sel_or_pwd_changed:
+                    last_res = self._last_check_result
+                    last_st = str(getattr(last_res, "status", "") or "")
+                    if last_st in ("missing_param", "disconnected", "wrong_connection", "warning_or_error"):
+                        self.check_current_step(use_ai=False)
+
+            self._ui_call(_react)
+
+    def ask_tutor(self, question: str) -> None:
+        """In-practice Q&A handler: pulls fresh sanitized snapshot on demand and answers in the HUD drawer."""
+        clean_q = str(question or "").strip()
+        if not clean_q:
+            return
+        idx = self.step_idx
+        step = self.current_step
+        history_copy = list(self._chat_history[-10:])
+
+        def _worker() -> None:
+            chat_fn = _try_load_chat_fn()
+            if chat_fn is None:
+                def _apply_err() -> None:
+                    if self._shutting_down:
+                        return
+                    if hasattr(self.hud, "append_chat_message"):
+                        self.hud.append_chat_message("assistant", "答疑模块暂未就绪。", source="local_fallback")
+                        self.hud.set_chat_busy(False)
+                self._ui_call(_apply_err)
+                return
+
+            snap = self._capture_houdini_snapshot(step)
+            reply = chat_fn(
+                clean_q,
+                self.guide,
+                idx,
+                snapshot=snap,
+                last_check=self._last_check_result,
+                history=history_copy,
+                use_ai=True,
+            )
+
+            def _apply() -> None:
+                if self._shutting_down:
+                    return
+                self._chat_history.append({"role": "user", "content": clean_q})
+                self._chat_history.append({"role": "assistant", "content": reply.answer})
+                if len(self._chat_history) > 10:
+                    self._chat_history = self._chat_history[-10:]
+                if hasattr(self.hud, "append_chat_message"):
+                    self.hud.append_chat_message("assistant", reply.answer, source=reply.source)
+                    self.hud.set_chat_busy(False)
+
+            self._ui_call(_apply)
+
+        threading.Thread(target=_worker, name="WispTutorChat", daemon=True).start()
 
     def _keycap_anchor_for_window(self, win_rect: tuple[int, int, int, int]) -> tuple[int, int]:
         x1, y1, x2, y2 = win_rect
@@ -624,14 +827,21 @@ class WispOverlayController:
 
         threading.Thread(target=_worker, name="WispBeforeSnap", daemon=True).start()
 
-    def check_current_step(self) -> None:
+    def check_current_step(
+        self,
+        *,
+        silent_on_pending: bool = False,
+        use_ai: bool = True,
+        triggered_by_hotkey: bool = False,
+    ) -> None:
         """On-demand step verification: capture after-snapshot, run rule checker + tutor advisor."""
         self._check_seq += 1
         cseq = self._check_seq
         idx = self.step_idx
         step = self.current_step
 
-        self.hud.set_feedback("checking", "正在核验当前步骤...", "正在读取当前工程状态并与本步目标比对...")
+        if not silent_on_pending:
+            self.hud.set_feedback("checking", "正在核验当前步骤...", "正在读取当前工程状态并与本步目标比对...")
 
         def _worker() -> None:
             check_step_fn, explain_fn = _try_load_check_pipeline()
@@ -653,7 +863,7 @@ class WispOverlayController:
             after_snap = self._capture_houdini_snapshot(step)
             try:
                 result = check_step_fn(step, before_snap, after_snap)
-                feedback = explain_fn(step, result, use_ai=True)
+                feedback = explain_fn(step, result, use_ai=use_ai)
             except Exception as exc:
                 err_msg = str(exc)
 
@@ -684,6 +894,9 @@ class WispOverlayController:
                     display_status = "scene_empty"
 
             headline = str(getattr(feedback, "headline", "") or "核验完成")
+            if triggered_by_hotkey and status not in ("matched", "reasonable_deviation"):
+                headline = f"快捷键已触发，但 Houdini 中尚未生效：{headline}"
+
             parts: list[str] = []
             for attr, prefix in (
                 ("summary", ""),
@@ -699,9 +912,14 @@ class WispOverlayController:
             def _apply_result() -> None:
                 if self._shutting_down or cseq != self._check_seq:
                     return
+                self._last_check_result = result
                 self.hud.set_feedback(display_status, headline, detail, source=source)
                 if status in ("matched", "reasonable_deviation"):
                     self.canvas.flash_success(0.45)
+                    if triggered_by_hotkey:
+                        self.hud.set_status("✓ 按键已生效，本步已达成（可按 Alt+→ 进入下一步）", color="#68D391")
+                elif triggered_by_hotkey:
+                    self.hud.set_status("△ 已按下按键，但 Houdini 中操作尚未生效，请检查焦点或重做", color="#E5A93C")
 
             self._ui_call(_apply_result)
 
@@ -712,6 +930,8 @@ class WispOverlayController:
         self._check_seq += 1
         seq = self._locate_seq
         step = self.current_step
+        self._last_check_result = None
+        self._last_locate_state = "idle"
         self.hud.clear_feedback()
         self.hud.render_step(step, len(self.guide.steps))
         self.canvas.clear()
@@ -772,14 +992,15 @@ class WispOverlayController:
             self._run_async_locate(seq, step, win.rect, win.matched_app, win_hwnd=win.hwnd)
             return
 
-        # hint / fallback
-        self.hud.set_status("👁 画面参考步：对照卡片原图操作，完成后按 Alt+K 检查或 Alt+→ 下一步", color="#F6AD55")
+        # hint / fallback: still offer L0 HOM network node/port highlight or visible panel region highlight!
+        self._run_async_locate(seq, step, win.rect, win.matched_app, win_hwnd=win.hwnd)
 
     def relocate_current(self, *, auto_spotlight: bool = False) -> None:
         self._locate_seq += 1
         seq = self._locate_seq
         step = self.current_step
-        # Always clear stale highlight/spotlight before re-scanning so we never self-capture old labels
+        # Always clear stale highlight/spotlight AND wait 95ms for layered canvas hide before re-capturing
+        # (prevents self-capture blackout that drops template score from 1.0 -> 0.5832!)
         self.canvas.clear()
         self._verified_target = None
         self._sync_spotlight_ui(False)
@@ -787,12 +1008,24 @@ class WispOverlayController:
         if step.action_type in ("hotkey", "quick_search"):
             self._activate_step()
             return
-        if step.action_type == "hint":
-            spec = resolve_target_spec(step, self.profile)
-            if not spec.matched_from_profile and not getattr(step, "ui_path", None):
-                self._set_locate_feedback("not_found", "当前步为画面参考步，请展开参考截图对照操作", color="#9BA6B8")
+
+        def _delayed_scan() -> None:
+            if self._shutting_down or seq != self._locate_seq:
                 return
-        self._run_async_locate(seq, step, win.rect, win.matched_app, win_hwnd=win.hwnd, auto_spotlight=auto_spotlight)
+            fresh_win = find_target_window(self.profile)
+            self._run_async_locate(
+                seq,
+                step,
+                fresh_win.rect,
+                fresh_win.matched_app,
+                win_hwnd=fresh_win.hwnd,
+                auto_spotlight=auto_spotlight,
+            )
+
+        try:
+            self.root.after(95, _delayed_scan)
+        except Exception:
+            _delayed_scan()
 
     def _query_houdini_ui_anchors(self) -> dict[str, Any] | None:
         client = self._mcp_client
@@ -862,15 +1095,18 @@ class WispOverlayController:
             worker_error: str | None = None
             ui_path = _get_step_ui_path(step)
             try:
+                has_bridge = self._is_houdini_bridge_enabled()
+                ui_anchors = self._query_houdini_ui_anchors() if has_bridge else None
+                dpi_scale = float((ui_anchors or {}).get("dpi_scale") or 1.0)
                 spec = resolve_target_spec(step, self.profile)
 
-                # Icon steps & recognized cartridge toolbar targets go strictly through built-in GUI mapping
-                # (NEVER blindly fall through icon targets to full-window Chinese OCR!)
-                use_gui_mapper = (step.action_type == "icon") or (
-                    spec.matched_from_profile and bool(spec.toolbar_region)
-                )
-                if use_gui_mapper:
-                    ui_anchors = self._query_houdini_ui_anchors()
+                # Tier L0: HOM pixel-accurate locator for Houdini network nodes / blue display flag / wire ports
+                if has_bridge and ui_anchors is not None:
+                    gui_outcome = resolve_houdini_network_target(step, ui_anchors)
+
+                # Tier L1-Icon: ONLY `icon` steps enter toolbar slot/template mapper.
+                # NEVER route `ocr_text` steps into icon slotters!
+                if gui_outcome is None and step.action_type == "icon":
                     gui_outcome = resolve_gui_target(
                         step,
                         self.profile,
@@ -881,16 +1117,94 @@ class WispOverlayController:
                         grab_fn=lambda r: _grab_region_bgr(r, exclude_rects=exclude_rects),
                         allow_model=True,
                     )
-                elif ui_path:
-                    folder_chain, explicit_roi = self._query_houdini_folder_state(step, ui_path)
-                    hit = locate_progressive_target(
-                        ui_path=ui_path,
-                        panel_hint=step.panel,
+
+                # Tier L1-Text / Shelf / Parameter Panel OCR
+                if gui_outcome is None and step.action_type == "ocr_text" and ui_path:
+                    is_shelf = _is_shelf_button_step(step, ui_path)
+                    exp_d = step.expected_state if isinstance(step.expected_state, dict) else {}
+                    has_check_parm = isinstance(exp_d.get("check_target_parm"), dict) and bool(exp_d["check_target_parm"])
+                    is_parm = (not is_shelf) and (_is_param_panel_step(step) or has_check_parm)
+                    folder_chain = None
+                    explicit_roi = None
+                    if is_parm and has_bridge:
+                        # If target param belongs to a specific node type that isn't currently selected,
+                        # guide user to click that node in Network View first (parent relay)!
+                        focus_types, _ = _extract_focus_hints(step)
+                        ne_info = (ui_anchors or {}).get("network_editor") if isinstance(ui_anchors, dict) else None
+                        if focus_types and isinstance(ne_info, dict) and ne_info.get("present"):
+                            ne_nodes = ne_info.get("nodes") or []
+                            want_alias = {"transform": "xform", "geometry": "geo"}
+                            want_set = {want_alias.get(t.lower(), t.lower()) for t in focus_types}
+                            selected_match = any(
+                                n.get("selected")
+                                and want_alias.get(str(n.get("base_type") or "").lower(), str(n.get("base_type") or "").lower()) in want_set
+                                for n in ne_nodes
+                            )
+                            if not selected_match:
+                                target_node = next(
+                                    (
+                                        n
+                                        for n in ne_nodes
+                                        if want_alias.get(str(n.get("base_type") or "").lower(), str(n.get("base_type") or "").lower()) in want_set
+                                    ),
+                                    None,
+                                )
+                                if target_node is not None and target_node.get("in_canvas", True) and target_node.get("rect_physical"):
+                                    from core.gui_mapping.resolver import GuiLocateOutcome
+
+                                    gui_outcome = GuiLocateOutcome(
+                                        state="expand_parent",
+                                        rect=tuple(int(v) for v in target_node["rect_physical"]),
+                                        matched_text=f"先选中 {target_node.get('name', '目标节点')}",
+                                        confidence=1.0,
+                                        elapsed_ms=1.0,
+                                        method="gui_native_pane",
+                                        relay_stage="expand_parent",
+                                        relay_hint=f"请先在节点图点击选中「{target_node.get('name')}」，参数面板将自动刷新显示「{ui_path[-1]}」",
+                                    )
+                        if gui_outcome is None:
+                            folder_chain, explicit_roi = self._query_houdini_folder_state(step, ui_path)
+                            if explicit_roi is None and ui_anchors is not None:
+                                explicit_roi = resolve_panel_rect_phys(
+                                    step.panel or "parameters",
+                                    win_rect,
+                                    ui_anchors=ui_anchors,
+                                    profile=self.profile,
+                                )
+
+                    if gui_outcome is None:
+                        hit = locate_progressive_target(
+                            ui_path=ui_path,
+                            panel_hint=step.panel,
+                            profile=self.profile,
+                            win_rect=win_rect,
+                            explicit_roi=explicit_roi,
+                            folder_chain=folder_chain,
+                            is_shelf_button=is_shelf,
+                            expand_param_input=is_parm,
+                            dpi_scale=dpi_scale,
+                        )
+
+                # Tier L2-Panel: Provide visible panel region guide for hint / panel-level steps
+                if gui_outcome is None and hit is None and step.action_type == "hint":
+                    panel_key = step.panel or step.target
+                    panel_rect = resolve_panel_rect_phys(
+                        panel_key,
+                        win_rect,
+                        ui_anchors=ui_anchors,
                         profile=self.profile,
-                        win_rect=win_rect,
-                        explicit_roi=explicit_roi,
-                        folder_chain=folder_chain,
                     )
+                    if panel_rect is not None and matched_app:
+                        from core.gui_mapping.resolver import GuiLocateOutcome
+
+                        gui_outcome = GuiLocateOutcome(
+                            state="target_locked",
+                            rect=panel_rect,
+                            matched_text=f"操作区域：{panel_key}",
+                            confidence=0.9,
+                            elapsed_ms=1.0,
+                            method="gui_native_pane",
+                        )
             except Exception as exc:
                 worker_error = str(exc)
 

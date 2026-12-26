@@ -61,6 +61,8 @@ _SUBCLASS_UID = 0x57495350  # "WISP"
 
 # Keep live ctypes subclass callbacks pinned until WM_NCDESTROY to prevent GC crashes
 _SUBCLASS_REFS: dict[int, Any] = {}
+# HWNDs temporarily allowed to take keyboard focus (e.g. while typing in the Q&A drawer)
+_ALLOW_ACTIVATE_HWNDS: set[int] = set()
 
 if sys.platform == "win32":
     _SUBCLASSPROC = ctypes.WINFUNCTYPE(
@@ -239,8 +241,10 @@ def _install_noactivate_subclass(hwnd: int) -> bool:
         def _wndproc(h: int, msg: int, wp: int, lp: int, uid: int, _ref: int) -> int:
             try:
                 if msg == WM_MOUSEACTIVATE:
-                    return MA_NOACTIVATE
+                    if int(h) not in _ALLOW_ACTIVATE_HWNDS:
+                        return MA_NOACTIVATE
                 if msg == WM_NCDESTROY:
+                    _ALLOW_ACTIVATE_HWNDS.discard(int(h))
                     cb = _SUBCLASS_REFS.pop(int(h), None)
                     if cb is not None:
                         try:
@@ -307,6 +311,75 @@ def _setup_window_noactivate(tk_win: tk.Tk | tk.Toplevel) -> int:
         _exclude_from_capture(hwnd)
         _install_noactivate_subclass(hwnd)
         return int(hwnd)
+    except Exception:
+        return 0
+
+
+def _set_window_activatable(
+    tk_win: tk.Tk | tk.Toplevel,
+    activatable: bool,
+    *,
+    restore_hwnd: int = 0,
+) -> int:
+    """Temporarily toggle WS_EX_NOACTIVATE for typing inside the Q&A drawer, then strictly restore it.
+
+    When `activatable=True`, captures and returns the previous foreground HWND (e.g. Houdini)
+    so focus can be returned cleanly when the user submits, presses Esc, or closes the drawer.
+    """
+    if sys.platform != "win32":
+        return 0
+    try:
+        hwnd = _get_toplevel_hwnd(tk_win)
+        if not hwnd:
+            return 0
+        user32 = ctypes.windll.user32
+        get_wl = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_wl = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_wl.restype = ctypes.c_ssize_t
+        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_wl.restype = ctypes.c_ssize_t
+
+        style = get_wl(wintypes.HWND(hwnd), GWL_EXSTYLE)
+        if activatable:
+            prev_fg = int(user32.GetForegroundWindow() or 0)
+            _ALLOW_ACTIVATE_HWNDS.add(int(hwnd))
+            new_style = (style & ~WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW
+            set_wl(wintypes.HWND(hwnd), GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                wintypes.HWND(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            )
+            try:
+                user32.SetForegroundWindow(wintypes.HWND(hwnd))
+            except Exception:
+                pass
+            return prev_fg if prev_fg and prev_fg != hwnd else 0
+
+        _ALLOW_ACTIVATE_HWNDS.discard(int(hwnd))
+        new_style = style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        set_wl(wintypes.HWND(hwnd), GWL_EXSTYLE, new_style)
+        user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        if restore_hwnd and restore_hwnd != hwnd:
+            try:
+                if user32.IsWindow(wintypes.HWND(restore_hwnd)) and user32.IsWindowVisible(wintypes.HWND(restore_hwnd)):
+                    user32.SetForegroundWindow(wintypes.HWND(restore_hwnd))
+            except Exception:
+                pass
+        return 0
     except Exception:
         return 0
 
@@ -449,6 +522,7 @@ class WispHudCard:
         on_reconnect_bridge: Callable[[], None] | None = None,
         on_manual_mark: Callable[[], None] | None = None,
         on_manual_confirm: Callable[[], None] | None = None,
+        on_ask_tutor: Callable[[str], None] | None = None,
         prefs_path: Path | str | None = None,
         dock_hint: str = "left",
     ) -> None:
@@ -465,6 +539,7 @@ class WispHudCard:
         self._on_reconnect_bridge = on_reconnect_bridge
         self._on_manual_mark = on_manual_mark
         self._on_manual_confirm = on_manual_confirm
+        self._on_ask_tutor = on_ask_tutor
         self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         self._dock_hint = "right" if str(dock_hint or "").strip().lower() == "right" else "left"
 
@@ -513,6 +588,12 @@ class WispHudCard:
         self._zoom_win: tk.Toplevel | None = None
         self._zoom_photo: ImageTk.PhotoImage | None = None
         self._bridge_detail = ""
+        # In-practice Q&A drawer state
+        self._chat_open = False
+        self._chat_typing = False
+        self._chat_busy = False
+        self._chat_prev_fg_hwnd = 0
+        self._chat_messages: list[dict[str, str]] = []
 
         # Drag / resize state
         self._drag_dx = 0
@@ -1019,6 +1100,125 @@ class WispHudCard:
             padx=8,
             pady=3,
         )
+        self._btn_fb_ask = tk.Button(
+            self._fb_actions,
+            text="问助教为什么",
+            command=lambda: self._quick_ask_tutor("我哪里错了？"),
+            bg=_CHECK_BG,
+            fg=_CHECK_FG,
+            activebackground=_CHECK_ACTIVE,
+            activeforeground="#FFFFFF",
+            bd=0,
+            font=self._font_micro_bold,
+            cursor="hand2",
+            padx=8,
+            pady=3,
+        )
+
+        # Disclosure 4: Collapsible In-Practice Tutor Q&A Drawer (hidden by default)
+        self._chat_section = tk.Frame(content, bg=self._bg)
+        self._chat_box = tk.Frame(self._chat_section, bg=self._border, padx=1, pady=1)
+        self._chat_box.pack(fill="x")
+        self._chat_inner = tk.Frame(self._chat_box, bg=self._card, padx=9, pady=8)
+        self._chat_inner.pack(fill="both", expand=True)
+
+        chat_hdr = tk.Frame(self._chat_inner, bg=self._card)
+        chat_hdr.pack(fill="x")
+        tk.Label(
+            chat_hdr,
+            text="💬 问助教（结合当前步骤与 Houdini 状态）",
+            bg=self._card,
+            fg="#7CE3DA",
+            font=self._font_section,
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        tk.Button(
+            chat_hdr,
+            text="收起",
+            command=lambda: self.toggle_chat_drawer(False),
+            bg=self._card,
+            fg=self._muted,
+            activebackground=self._card_hi,
+            activeforeground=self._fg,
+            bd=0,
+            font=self._font_micro,
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="right")
+
+        # 3 one-tap zero-focus quick-question pills
+        self._chat_pills = tk.Frame(self._chat_inner, bg=self._card)
+        self._chat_pills.pack(fill="x", pady=(6, 6))
+        for q_text in ("这个节点干嘛的？", "我哪里错了？", "为什么和老师不一样？"):
+            tk.Button(
+                self._chat_pills,
+                text=q_text,
+                command=lambda q=q_text: self._quick_ask_tutor(q),
+                bg="#1D2733",
+                fg="#C9D8EB",
+                activebackground="#28374A",
+                activeforeground="#FFFFFF",
+                bd=0,
+                font=self._font_micro,
+                cursor="hand2",
+                padx=7,
+                pady=3,
+            ).pack(side="left", padx=(0, 4))
+
+        # Conversation history list (latest turns)
+        self._chat_history_frame = tk.Frame(self._chat_inner, bg=self._card)
+        self._chat_history_frame.pack(fill="x", pady=(0, 6))
+
+        # Recoverable focus input row
+        self._chat_focus_hint = tk.Label(
+            self._chat_inner,
+            text="点击输入框可打字；回车发送或按 Esc 立即返回 Houdini",
+            bg=self._card,
+            fg=self._dim,
+            font=self._font_micro,
+            anchor="w",
+            justify="left",
+            wraplength=320,
+        )
+        self._chat_focus_hint.pack(fill="x", pady=(0, 4))
+
+        input_row = tk.Frame(self._chat_inner, bg=self._card)
+        input_row.pack(fill="x")
+        self._chat_entry = tk.Entry(
+            input_row,
+            bg="#121720",
+            fg=self._fg,
+            insertbackground="#7CE3DA",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=self._border,
+            highlightcolor="#3EC6BA",
+            font=self._font_detail,
+            state="disabled",
+            disabledbackground="#151B24",
+            disabledforeground=self._muted,
+        )
+        self._chat_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        self._chat_entry.bind("<Button-1>", self._enter_chat_typing_mode)
+        self._chat_entry.bind("<Return>", self._submit_chat_entry)
+        self._chat_entry.bind("<Escape>", self._exit_chat_typing_mode)
+
+        self._btn_chat_send = tk.Button(
+            input_row,
+            text="发送",
+            command=self._submit_chat_entry,
+            bg=_PRIMARY_BG,
+            fg=_PRIMARY_FG,
+            activebackground=_PRIMARY_ACTIVE,
+            activeforeground=_PRIMARY_FG,
+            bd=0,
+            font=self._font_micro_bold,
+            cursor="hand2",
+            padx=9,
+            pady=4,
+        )
+        self._btn_chat_send.pack(side="right")
 
     def _build_row2_footer(self) -> None:
         footer_wrap = tk.Frame(self._shell, bg=self._chrome_bg)
@@ -1103,16 +1303,17 @@ class WispHudCard:
         )
         self._btn_next.grid(row=0, column=2, sticky="ew", padx=(4, 0))
 
-        # Tier 2: Utility row (Locate | Spotlight | ? Shortcuts)
+        # Tier 2: Utility row (Locate | Spotlight | Ask Tutor | ? Shortcuts)
         row_util = tk.Frame(inner, bg=self._chrome_bg)
         row_util.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         row_util.columnconfigure(0, weight=1, uniform="util")
         row_util.columnconfigure(1, weight=1, uniform="util")
         row_util.columnconfigure(2, weight=1, uniform="util")
+        row_util.columnconfigure(3, weight=1, uniform="util")
 
         self._btn_relocate = tk.Button(
             row_util,
-            text="◎ 照亮 (Alt+R)",
+            text="◎ 照亮",
             command=self._on_relocate,
             bg=self._card,
             fg=self._muted,
@@ -1123,11 +1324,11 @@ class WispHudCard:
             cursor="hand2",
             pady=4,
         )
-        self._btn_relocate.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self._btn_relocate.grid(row=0, column=0, sticky="ew", padx=(0, 3))
 
         self._btn_spotlight = tk.Button(
             row_util,
-            text="聚光灯 (Alt+S)",
+            text="聚光灯",
             command=self._on_toggle_spotlight,
             bg=self._card,
             fg=self._muted,
@@ -1138,7 +1339,22 @@ class WispHudCard:
             cursor="hand2",
             pady=4,
         )
-        self._btn_spotlight.grid(row=0, column=1, sticky="ew", padx=3)
+        self._btn_spotlight.grid(row=0, column=1, sticky="ew", padx=2)
+
+        self._btn_chat_toggle = tk.Button(
+            row_util,
+            text="💬 问助教",
+            command=lambda: self.toggle_chat_drawer(),
+            bg=self._card,
+            fg="#7CE3DA",
+            activebackground=self._card_hi,
+            activeforeground="#FFFFFF",
+            bd=0,
+            font=self._font_btn_tool,
+            cursor="hand2",
+            pady=4,
+        )
+        self._btn_chat_toggle.grid(row=0, column=2, sticky="ew", padx=2)
 
         self._btn_shortcuts = tk.Button(
             row_util,
@@ -1153,7 +1369,7 @@ class WispHudCard:
             cursor="hand2",
             pady=4,
         )
-        self._btn_shortcuts.grid(row=0, column=2, sticky="ew", padx=(4, 0))
+        self._btn_shortcuts.grid(row=0, column=3, sticky="ew", padx=(3, 0))
 
     def _build_resize_grips(self) -> None:
         r = self.root
@@ -1454,6 +1670,10 @@ class WispHudCard:
     def _on_root_destroy(self, event: tk.Event) -> None:
         if event.widget is not self.root:
             return
+        try:
+            self._exit_chat_typing_mode()
+        except Exception:
+            pass
         for attr in ("_reflow_after_id", "_thumb_after_id"):
             after_id = getattr(self, attr, None)
             if after_id is not None:
@@ -1499,6 +1719,10 @@ class WispHudCard:
         self._lbl_principle.configure(wraplength=inner_card)
         self._fb_headline.configure(wraplength=fb_head_wrap)
         self._fb_detail.configure(wraplength=inner_card)
+        if hasattr(self, "_chat_focus_hint"):
+            self._chat_focus_hint.configure(wraplength=inner_card)
+        if hasattr(self, "_chat_history_frame") and self._chat_open:
+            self._render_chat_messages(inner_card)
 
         self._layout_chips(avail)
 
@@ -1637,6 +1861,13 @@ class WispHudCard:
         else:
             self._feedback_section.pack_forget()
 
+        # 4. In-practice Q&A drawer
+        if self._chat_open:
+            if not self._chat_section.winfo_ismapped():
+                self._chat_section.pack(fill="x", pady=(0, 6))
+        else:
+            self._chat_section.pack_forget()
+
     def _toggle_feedback_detail(self) -> None:
         if not self._feedback_visible:
             return
@@ -1705,6 +1936,177 @@ class WispHudCard:
     def _handle_manual_confirm(self) -> None:
         if self._on_manual_confirm is not None:
             self._on_manual_confirm()
+
+    # ------------------------------------------------------------------
+    # In-Practice Q&A Drawer & Recoverable Focus Management
+    # ------------------------------------------------------------------
+
+    def toggle_chat_drawer(self, open_state: bool | None = None) -> None:
+        """Open or collapse the in-practice Q&A drawer without leaving the HUD card."""
+        target_open = (not self._chat_open) if open_state is None else bool(open_state)
+        self._chat_open = target_open
+        if not target_open:
+            self._exit_chat_typing_mode()
+            self._btn_chat_toggle.configure(bg=self._card, fg="#7CE3DA")
+        else:
+            if self._collapsed:
+                self._toggle_collapse()
+            self._btn_chat_toggle.configure(bg=_SPOT_ACTIVE_BG, fg=_SPOT_ACTIVE_FG)
+        self._apply_section_visibility()
+        self._reflow_layout(immediate_thumb=False)
+        if target_open:
+            try:
+                self._scroll_canvas.yview_moveto(1.0)
+            except Exception:
+                pass
+
+    def _enter_chat_typing_mode(self, _event: tk.Event | None = None) -> str | None:
+        if not self._chat_open or self._chat_busy:
+            return None
+        if not self._chat_typing:
+            self._chat_prev_fg_hwnd = _set_window_activatable(self.root, True)
+            self._chat_typing = True
+        try:
+            self._chat_entry.configure(state="normal")
+            self._chat_entry.focus_set()
+            self._chat_focus_hint.configure(
+                text="⌨ 输入中 · 按回车发送，按 Esc 立即归还焦点给 Houdini",
+                fg="#7CE3DA",
+            )
+        except Exception:
+            pass
+        return None
+
+    def _exit_chat_typing_mode(self, _event: tk.Event | None = None) -> str | None:
+        prev_hwnd = self._chat_prev_fg_hwnd
+        self._chat_prev_fg_hwnd = 0
+        was_typing = self._chat_typing
+        self._chat_typing = False
+        try:
+            if hasattr(self, "_chat_entry") and self._chat_entry.winfo_exists():
+                self._chat_entry.configure(state="disabled")
+            if hasattr(self, "_chat_focus_hint") and self._chat_focus_hint.winfo_exists():
+                self._chat_focus_hint.configure(
+                    text="点击输入框可打字；回车发送或按 Esc 立即返回 Houdini",
+                    fg=self._dim,
+                )
+        except Exception:
+            pass
+        if was_typing or prev_hwnd:
+            _set_window_activatable(self.root, False, restore_hwnd=prev_hwnd)
+        return "break"
+
+    def _quick_ask_tutor(self, question: str) -> None:
+        """Ask a preset question without stealing keyboard focus from Houdini."""
+        q = str(question or "").strip()
+        if not q or self._chat_busy:
+            return
+        if not self._chat_open:
+            self.toggle_chat_drawer(True)
+        self._exit_chat_typing_mode()
+        self._dispatch_chat_question(q)
+
+    def _submit_chat_entry(self, _event: tk.Event | None = None) -> str | None:
+        if self._chat_busy:
+            return "break"
+        try:
+            q = str(self._chat_entry.get() or "").strip()
+            self._chat_entry.delete(0, "end")
+        except Exception:
+            q = ""
+        # Always restore non-activating mode and hand focus back to Houdini immediately after submit
+        self._exit_chat_typing_mode()
+        if q:
+            self._dispatch_chat_question(q)
+        return "break"
+
+    def _dispatch_chat_question(self, question: str) -> None:
+        self.append_chat_message("user", question)
+        self.append_chat_message("assistant", "正在结合当前步骤与 Houdini 状态思考...", pending=True)
+        self.set_chat_busy(True)
+        if self._on_ask_tutor is not None:
+            self._on_ask_tutor(question)
+
+    def set_chat_busy(self, busy: bool) -> None:
+        self._chat_busy = bool(busy)
+        try:
+            self._btn_chat_send.configure(state=("disabled" if self._chat_busy else "normal"))
+        except Exception:
+            pass
+
+    def append_chat_message(
+        self,
+        role: str,
+        text: str,
+        *,
+        source: str = "",
+        pending: bool = False,
+    ) -> None:
+        """Append or replace pending assistant reply in the in-practice Q&A drawer."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if role == "assistant" and not pending and self._chat_messages and self._chat_messages[-1].get("pending") == "1":
+            self._chat_messages.pop()
+        self._chat_messages.append(
+            {
+                "role": role,
+                "text": clean,
+                "source": source,
+                "pending": "1" if pending else "0",
+            }
+        )
+        # Cap rendered history to last 8 bubbles (4 turns)
+        if len(self._chat_messages) > 8:
+            self._chat_messages = self._chat_messages[-8:]
+        inner_card = max(170, self._available_content_width() - 20)
+        self._render_chat_messages(inner_card)
+        self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all"))
+        try:
+            self._scroll_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _render_chat_messages(self, wrap_w: int) -> None:
+        if not hasattr(self, "_chat_history_frame"):
+            return
+        for child in self._chat_history_frame.winfo_children():
+            child.destroy()
+        if not self._chat_messages:
+            tk.Label(
+                self._chat_history_frame,
+                text="随时点击上方快捷问题，或输入你的疑问（不退出跟练，不传屏）。",
+                bg=self._card,
+                fg=self._dim,
+                font=self._font_micro,
+                anchor="w",
+                justify="left",
+                wraplength=wrap_w,
+            ).pack(fill="x", pady=2)
+            return
+        for msg in self._chat_messages[-6:]:
+            is_user = msg["role"] == "user"
+            bubble_bg = "#1D2836" if is_user else "#161E29"
+            prefix = "你：" if is_user else "助教："
+            fg = "#E5EFFA" if is_user else "#C7E9E5"
+            if msg.get("pending") == "1":
+                fg = self._muted
+            box = tk.Frame(self._chat_history_frame, bg=bubble_bg, padx=7, pady=5)
+            box.pack(fill="x", pady=2)
+            src_tag = ""
+            if not is_user and msg.get("source"):
+                s = msg["source"].strip().lower()
+                src_tag = " [AI助教]" if s in ("ai", "llm") else " [本地答疑]"
+            tk.Label(
+                box,
+                text=f"{prefix}{msg['text']}{src_tag}",
+                bg=bubble_bg,
+                fg=fg,
+                font=self._font_detail,
+                anchor="w",
+                justify="left",
+                wraplength=max(150, wrap_w - 18),
+            ).pack(fill="x")
 
     def _copy_text(self, value: str, toast: str) -> None:
         if not value:
@@ -1829,12 +2231,16 @@ class WispHudCard:
         # Configure on-demand action buttons inside feedback detail
         self._btn_fb_reconnect.pack_forget()
         self._btn_fb_confirm.pack_forget()
+        self._btn_fb_ask.pack_forget()
         show_actions = False
         if st_key == "bridge_disconnected":
             self._btn_fb_reconnect.pack(side="left", padx=(0, 6))
             show_actions = True
         if st_key in _MANUAL_CONFIRM_STATUSES:
-            self._btn_fb_confirm.pack(side="left")
+            self._btn_fb_confirm.pack(side="left", padx=(0, 6))
+            show_actions = True
+        if st_key in ("wrong_connection", "disconnected", "missing_param", "warning_or_error", "reasonable_deviation"):
+            self._btn_fb_ask.pack(side="left")
             show_actions = True
         if show_actions:
             if not self._fb_actions.winfo_ismapped():
@@ -1859,6 +2265,7 @@ class WispHudCard:
         self._fb_detail.configure(text="")
         self._btn_fb_reconnect.pack_forget()
         self._btn_fb_confirm.pack_forget()
+        self._btn_fb_ask.pack_forget()
         self._fb_actions.pack_forget()
         self._feedback_body.pack_forget()
         self._feedback_section.pack_forget()
