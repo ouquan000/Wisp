@@ -18,6 +18,7 @@ import math
 import re
 import shutil
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -25,13 +26,21 @@ from typing import Any
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 
-from config import (
-    CONTACT_SHEET_TILE_SIZE,
-    FALLBACK_VISION_MODEL,
-    PANEL_CROP_TILE_SIZE,
-    PLANNER_CHUNK_FRAMES,
-    PLANNER_CHUNK_OVERLAP,
-    PLANNER_HTTP_TIMEOUT,
+import config
+from core.chunk_cache import (
+    CHUNK_CACHE_FORMAT_VERSION,
+    build_source_fingerprint,
+    chunk_cache_dir,
+    chunk_cache_file,
+    compute_chunk_cache_key,
+    load_valid_chunk_cache,
+    sanitize_namespace,
+    save_chunk_cache,
+)
+from core.chunking import (
+    ChunkPlan,
+    merge_and_audit_chunks,
+    plan_adaptive_chunks,
 )
 from core.frame_ocr import get_ocr_regions
 from core.guide_store import save_guide
@@ -56,6 +65,11 @@ def _load_badge_font(size: int = 16) -> ImageFont.FreeTypeFont | ImageFont.Image
     return ImageFont.load_default()
 
 
+def _effective_jpeg_quality(delta: int = 0) -> int:
+    base = int(getattr(config, "FRAME_JPEG_QUALITY", 86))
+    return max(50, min(95, base + delta))
+
+
 def _build_contact_sheets(
     frames: list[ExtractedFrame],
     per_sheet: int = 4,
@@ -63,6 +77,7 @@ def _build_contact_sheets(
     """Stitch up to 4 frames into a crisp 2x2 contact sheet with header strips (never covering UI)."""
     if len(frames) <= 3:
         sheets: list[tuple[str, list[ExtractedFrame]]] = []
+        single_q = _effective_jpeg_quality(-1)
         for frame in frames:
             with Image.open(frame.abs_path) as img:
                 rgb = img.convert("RGB")
@@ -70,11 +85,12 @@ def _build_contact_sheets(
                     ratio = 1200 / float(rgb.width)
                     rgb = rgb.resize((1200, int(rgb.height * ratio)), Image.Resampling.LANCZOS)
                 buf = BytesIO()
-                rgb.save(buf, format="JPEG", quality=85)
+                rgb.save(buf, format="JPEG", quality=single_q)
                 sheets.append((base64.b64encode(buf.getvalue()).decode("ascii"), [frame]))
         return sheets
 
-    tile_w, tile_h = CONTACT_SHEET_TILE_SIZE
+    tile_w, tile_h = config.CONTACT_SHEET_TILE_SIZE
+    grid_q = _effective_jpeg_quality(-3)
     header_h = 26
     font = _load_badge_font(16)
     sheets = []
@@ -96,7 +112,7 @@ def _build_contact_sheets(
                 tile = img.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
                 canvas.paste(tile, (ox, oy + header_h))
         buf = BytesIO()
-        canvas.save(buf, format="JPEG", quality=83)
+        canvas.save(buf, format="JPEG", quality=grid_q)
         sheets.append((base64.b64encode(buf.getvalue()).decode("ascii"), chunk))
     return sheets
 
@@ -109,7 +125,8 @@ def _build_panel_detail_sheets(
     """Crop each frame's parameter panel at ~1:1 native clarity so small parameter values stay legible."""
     regions = get_ocr_regions(profile)
     px1, py1, px2, py2 = regions["param_panel"]
-    tile_w, tile_h = PANEL_CROP_TILE_SIZE
+    tile_w, tile_h = config.PANEL_CROP_TILE_SIZE
+    panel_q = _effective_jpeg_quality(0)
     header_h = 24
     font = _load_badge_font(15)
 
@@ -139,7 +156,7 @@ def _build_panel_detail_sheets(
                 panel.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
                 canvas.paste(panel, (ox, header_h))
         buf = BytesIO()
-        canvas.save(buf, format="JPEG", quality=86)
+        canvas.save(buf, format="JPEG", quality=panel_q)
         sheets.append((base64.b64encode(buf.getvalue()).decode("ascii"), chunk))
     return sheets
 
@@ -315,24 +332,28 @@ def _nearest_frame(frames: list[ExtractedFrame], ts_sec: float) -> ExtractedFram
     return min(frames, key=lambda f: abs(f.timestamp_sec - ts_sec))
 
 
-def _call_vision_model(
+def _call_vision_model_with_meta(
     model: str,
     system_prompt: str,
     user_content: list[dict[str, Any]],
     *,
     base_url: str | None = None,
     api_key: str | None = None,
-) -> dict[str, Any]:
+    timeout_sec: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Call vision model with configurable timeout and return (validated_payload, telemetry_meta)."""
     runtime = get_runtime_settings() if (base_url is None or api_key is None) else None
     eff_base_url = (base_url if base_url is not None else runtime.base_url).rstrip("/")
     eff_api_key = api_key if api_key is not None else runtime.api_key
+    read_timeout = float(timeout_sec if timeout_sec is not None else config.PLANNER_HTTP_TIMEOUT)
 
     base_messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
     ]
-    timeout = httpx.Timeout(PLANNER_HTTP_TIMEOUT, connect=10.0)
+    timeout = httpx.Timeout(read_timeout, connect=min(15.0, read_timeout))
     last_parse_err = ""
+    t_total_start = time.perf_counter()
 
     # Controlled retry: at most 1 retry ONLY when HTTP 200 fails JSON/schema validation
     for attempt in range(2):
@@ -377,6 +398,7 @@ def _call_vision_model(
         try:
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
+            usage = data.get("usage") if isinstance(data, dict) else None
         except Exception as exc:
             last_parse_err = f"响应信封解析失败：{redact_secret(str(exc), eff_api_key)}"
             if attempt == 0:
@@ -385,7 +407,13 @@ def _call_vision_model(
 
         try:
             parsed = _extract_json_object(content if isinstance(content, str) else "")
-            return _validate_planner_payload(parsed)
+            validated = _validate_planner_payload(parsed)
+            meta = {
+                "elapsed_sec": round(time.perf_counter() - t_total_start, 2),
+                "attempts": attempt + 1,
+                "usage": usage if isinstance(usage, dict) else None,
+            }
+            return validated, meta
         except JsonParseError as parse_exc:
             last_parse_err = str(parse_exc)
             if attempt == 0:
@@ -395,21 +423,27 @@ def _call_vision_model(
     raise RuntimeError(f"备课模型返回格式无效：{last_parse_err}")
 
 
-def _build_user_content_for_frames(
-    ingest: IngestResult,
-    frames: list[ExtractedFrame],
-    profile: dict[str, Any],
-    subtitles_slice: str,
-    part_label: str = "",
-) -> list[dict[str, Any]]:
-    sheets = _build_contact_sheets(frames)
-    panel_sheets = _build_panel_detail_sheets(frames, profile)
+def _call_vision_model(
+    model: str,
+    system_prompt: str,
+    user_content: list[dict[str, Any]],
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout_sec: float | None = None,
+) -> dict[str, Any]:
+    validated, _meta = _call_vision_model_with_meta(
+        model,
+        system_prompt,
+        user_content,
+        base_url=base_url,
+        api_key=api_key,
+        timeout_sec=timeout_sec,
+    )
+    return validated
 
-    sub_preview = subtitles_slice.strip()
-    if len(sub_preview) > 18000:
-        sub_preview = sub_preview[:18000] + "\n...(字幕过长已截断)"
 
-    # Assemble local RapidOCR parameter panel transcripts for these frames
+def _build_chunk_ocr_section(ingest: IngestResult, frames: list[ExtractedFrame]) -> str:
     ocr_blocks: list[str] = []
     for f in frames:
         txt = (ingest.frame_ocr or {}).get(f.rel_path, "").strip()
@@ -418,12 +452,47 @@ def _build_user_content_for_frames(
     ocr_section = "\n\n".join(ocr_blocks)
     if len(ocr_section) > 12000:
         ocr_section = ocr_section[:12000] + "\n...(OCR文本过长已截断)"
+    return ocr_section
+
+
+def _build_user_content_for_frames(
+    ingest: IngestResult,
+    frames: list[ExtractedFrame],
+    profile: dict[str, Any],
+    subtitles_slice: str,
+    part_label: str = "",
+    *,
+    core_range_label: str = "",
+    context_before_paths: list[str] | None = None,
+    context_after_paths: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    sheets = _build_contact_sheets(frames) if frames else []
+    panel_sheets = _build_panel_detail_sheets(frames, profile) if frames else []
+
+    sub_preview = subtitles_slice.strip()
+    if len(sub_preview) > 18000:
+        sub_preview = sub_preview[:18000] + "\n...(字幕过长已截断)"
+
+    ocr_section = _build_chunk_ocr_section(ingest, frames)
+    frame_range_txt = (
+        f"{frames[0].timestamp_label} ~ {frames[-1].timestamp_label}（共 {len(frames)} 帧）"
+        if frames
+        else (core_range_label or "无关键帧")
+    )
+    ctx_notes: list[str] = []
+    if core_range_label:
+        ctx_notes.append(f"本段唯一归属时间区间：{core_range_label}（仅输出落在此核心区间内的步骤）")
+    if context_before_paths:
+        ctx_notes.append(f"前文参考帧（仅供参考，勿重复输出）：{', '.join(context_before_paths)}")
+    if context_after_paths:
+        ctx_notes.append(f"后文参考帧（仅供参考，勿抢先输出）：{', '.join(context_after_paths)}")
+    ctx_block = ("\n" + "\n".join(ctx_notes)) if ctx_notes else ""
 
     header = (
         f"视频标题：{ingest.title}{f'（{part_label}）' if part_label else ''}\n"
         f"UP 主：{ingest.uploader or '未知'}\n"
         f"总时长：{format_timestamp(ingest.duration_sec)}（{ingest.duration_sec:.1f}秒）\n"
-        f"本段帧时间范围：{frames[0].timestamp_label} ~ {frames[-1].timestamp_label}（共 {len(frames)} 帧）\n"
+        f"本段帧时间范围：{frame_range_txt}{ctx_block}\n"
         f"字幕来源：{ingest.subtitle_source}\n\n"
         f"【字幕文本】\n{sub_preview or '（无字幕，请结合下方关键帧画面、高清参数特写图与本地OCR面板文字拆解）'}\n\n"
         f"【本地 OCR 抄录的各帧参数面板文字（辅助核对参数名与数值，如有识别笔误以特写图为准）】\n"
@@ -466,23 +535,12 @@ def _build_user_content_for_frames(
     return user_content
 
 
-def _split_frame_chunks(frames: list[ExtractedFrame]) -> list[list[ExtractedFrame]]:
-    """Split long tutorials (>16 frames) into overlapping windows so vision API stays fast & complete."""
-    if len(frames) <= PLANNER_CHUNK_FRAMES + 4:
-        return [frames]
-    chunks: list[list[ExtractedFrame]] = []
-    step = max(4, PLANNER_CHUNK_FRAMES - PLANNER_CHUNK_OVERLAP)
-    idx = 0
-    while idx < len(frames):
-        chunk = frames[idx : idx + PLANNER_CHUNK_FRAMES]
-        chunks.append(chunk)
-        if idx + PLANNER_CHUNK_FRAMES >= len(frames):
-            break
-        idx += step
-    return chunks
-
-
-def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> list[GuideStep]:
+def _sanitize_steps(
+    steps: list[GuideStep],
+    frames: list[ExtractedFrame],
+    *,
+    dedupe: bool = True,
+) -> list[GuideStep]:
     """Validate and clean model output so Step 2 overlay (OCR/hotkey/quick_search) works reliably."""
     frame_by_path = {f.rel_path: f for f in frames}
     cleaned: list[GuideStep] = []
@@ -527,6 +585,11 @@ def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> lis
 
         cleaned.append(step)
 
+    if not dedupe:
+        for i, step in enumerate(cleaned, start=1):
+            step.index = i
+        return cleaned
+
     # Sort by timestamp and deduplicate overlap-boundary duplicates
     cleaned.sort(key=lambda s: (s.timestamp_sec, s.index))
     deduped: list[GuideStep] = []
@@ -569,13 +632,440 @@ def _sanitize_steps(steps: list[GuideStep], frames: list[ExtractedFrame]) -> lis
     return deduped
 
 
+def _build_chunk_text_captions(
+    ingest: IngestResult,
+    frames: list[ExtractedFrame],
+    subtitles_slice: str,
+    part_label: str = "",
+    *,
+    core_range_label: str = "",
+    context_before_paths: list[str] | None = None,
+    context_after_paths: list[str] | None = None,
+) -> tuple[str, list[str], list[str]]:
+    """Build deterministic text header & image captions without opening or encoding images."""
+    sub_preview = subtitles_slice.strip()
+    if len(sub_preview) > 18000:
+        sub_preview = sub_preview[:18000] + "\n...(字幕过长已截断)"
+
+    ocr_section = _build_chunk_ocr_section(ingest, frames)
+    frame_range_txt = (
+        f"{frames[0].timestamp_label} ~ {frames[-1].timestamp_label}（共 {len(frames)} 帧）"
+        if frames
+        else (core_range_label or "无关键帧")
+    )
+    ctx_notes: list[str] = []
+    if core_range_label:
+        ctx_notes.append(f"本段唯一归属时间区间：{core_range_label}（仅输出落在此核心区间内的步骤）")
+    if context_before_paths:
+        ctx_notes.append(f"前文参考帧（仅供参考，勿重复输出）：{', '.join(context_before_paths)}")
+    if context_after_paths:
+        ctx_notes.append(f"后文参考帧（仅供参考，勿抢先输出）：{', '.join(context_after_paths)}")
+    ctx_block = ("\n" + "\n".join(ctx_notes)) if ctx_notes else ""
+
+    header = (
+        f"视频标题：{ingest.title}{f'（{part_label}）' if part_label else ''}\n"
+        f"UP 主：{ingest.uploader or '未知'}\n"
+        f"总时长：{format_timestamp(ingest.duration_sec)}（{ingest.duration_sec:.1f}秒）\n"
+        f"本段帧时间范围：{frame_range_txt}{ctx_block}\n"
+        f"字幕来源：{ingest.subtitle_source}\n\n"
+        f"【字幕文本】\n{sub_preview or '（无字幕，请结合下方关键帧画面、高清参数特写图与本地OCR面板文字拆解）'}\n\n"
+        f"【本地 OCR 抄录的各帧参数面板文字（辅助核对参数名与数值，如有识别笔误以特写图为准）】\n"
+        f"{ocr_section or '（本段未检出面板文字）'}\n\n"
+        "【视觉输入说明】下方先提供完整画面 2x2 拼图（看全局步骤、弹窗与时间轴），再提供 1:1 高清参数面板特写拼图（专门用来看清参数名和数字）。\n"
+        "请严格输出 JSON（每步 frame_file 必须填写对应的 frames/frame_xxx.jpg 路径，能看清的参数全部填入 params）："
+    )
+
+    slot_names = ("左上", "右上", "左下", "右下")
+    contact_captions: list[str] = []
+    if frames:
+        if len(frames) <= 3:
+            for s_idx, f0 in enumerate(frames, start=1):
+                contact_captions.append(
+                    f"完整截图 {s_idx}: {f0.rel_path} | 时间: {f0.timestamp_label} ({f0.timestamp_sec}s)"
+                )
+        else:
+            for s_idx, start in enumerate(range(0, len(frames), 4), start=1):
+                chunk = frames[start : start + 4]
+                if len(chunk) == 1:
+                    f0 = chunk[0]
+                    contact_captions.append(
+                        f"完整截图 {s_idx}: {f0.rel_path} | 时间: {f0.timestamp_label} ({f0.timestamp_sec}s)"
+                    )
+                else:
+                    desc = "；".join(
+                        f"{slot_names[i]}={f.rel_path}({f.timestamp_label})"
+                        for i, f in enumerate(chunk)
+                    )
+                    contact_captions.append(f"完整画面 2x2 拼图 {s_idx}（{desc}）")
+
+    panel_captions: list[str] = []
+    if frames:
+        for p_idx, start in enumerate(range(0, len(frames), 4), start=1):
+            chunk = frames[start : start + 4]
+            desc = " | ".join(f"第{i + 1}栏={f.rel_path}({f.timestamp_label})" for i, f in enumerate(chunk))
+            panel_captions.append(f"高清参数面板特写图 {p_idx}（从左到右：{desc}）")
+
+    return header, contact_captions, panel_captions
+
+
+def _prepare_chunk_inputs(
+    ingest: IngestResult,
+    chunk: ChunkPlan,
+    total_chunks: int,
+    profile: dict[str, Any],
+    *,
+    source_fingerprint: str,
+    model: str,
+    temperature: float = 0.1,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Build deterministic prompt and 6-dimensional cache key WITHOUT encoding images upfront."""
+    core_range_label = f"{format_timestamp(chunk.core_start_sec)} ~ {format_timestamp(chunk.core_end_sec)}"
+    ctx_before_paths = [f.rel_path for f in chunk.context_before_frames]
+    ctx_after_paths = [f.rel_path for f in chunk.context_after_frames]
+
+    chunk_note = ""
+    if total_chunks > 1:
+        ctx_hint_parts: list[str] = []
+        if ctx_before_paths:
+            ctx_hint_parts.append("前文参考帧与参考字幕仅作上下文理解，切勿重复输出上一段已完成的操作")
+        if ctx_after_paths:
+            ctx_hint_parts.append("后文参考帧与参考字幕仅作衔接参考，切勿提前输出下一段操作")
+        ctx_hint = f"（{'；'.join(ctx_hint_parts)}。）" if ctx_hint_parts else ""
+        chunk_note = (
+            f"当前正在拆解整期教程的第 {chunk.index}/{total_chunks} 段，"
+            f"唯一归属时间区间为 {core_range_label}。"
+            f"请只输出归属本核心区间内的操作步骤，不要编造或重复其他时段内容。{ctx_hint}"
+        )
+
+    system_prompt = _build_system_prompt(profile, chunk_note=chunk_note)
+    part_label = f"第 {chunk.index}/{total_chunks} 段" if total_chunks > 1 else ""
+    header, contact_caps, panel_caps = _build_chunk_text_captions(
+        ingest=ingest,
+        frames=chunk.frames,
+        subtitles_slice=chunk.subtitle_slice,
+        part_label=part_label,
+        core_range_label=core_range_label if total_chunks > 1 else "",
+        context_before_paths=ctx_before_paths if total_chunks > 1 else None,
+        context_after_paths=ctx_after_paths if total_chunks > 1 else None,
+    )
+    user_text_concat = "\n".join([header, *contact_caps, *panel_caps])
+    ocr_section = _build_chunk_ocr_section(ingest, chunk.frames)
+    regions = get_ocr_regions(profile)
+    preprocess_params = {
+        "contact_sheet_tile_size": list(config.CONTACT_SHEET_TILE_SIZE),
+        "panel_crop_tile_size": list(config.PANEL_CROP_TILE_SIZE),
+        "frame_jpeg_quality": int(config.FRAME_JPEG_QUALITY),
+        "param_panel_region": list(regions.get("param_panel") or []),
+    }
+
+    cache_key = compute_chunk_cache_key(
+        source_fingerprint=source_fingerprint,
+        chunk_index=chunk.index,
+        core_start_sec=chunk.core_start_sec,
+        core_end_sec=chunk.core_end_sec,
+        window_start_sec=chunk.window_start_sec,
+        window_end_sec=chunk.window_end_sec,
+        frames=chunk.frames,
+        subtitle_slice=chunk.subtitle_slice,
+        ocr_slice=ocr_section,
+        profile_id=str(profile.get("id", "")),
+        preprocess_params=preprocess_params,
+        model=model,
+        temperature=temperature,
+        reasoning_effort=reasoning_effort,
+        system_prompt=system_prompt,
+        user_text=user_text_concat,
+        format_version=CHUNK_CACHE_FORMAT_VERSION,
+    )
+    return {
+        "chunk": chunk,
+        "system_prompt": system_prompt,
+        "part_label": part_label,
+        "core_range_label": core_range_label if total_chunks > 1 else "",
+        "ctx_before_paths": ctx_before_paths if total_chunks > 1 else None,
+        "ctx_after_paths": ctx_after_paths if total_chunks > 1 else None,
+        "cache_key": cache_key,
+        "range_info": {
+            "core_start_sec": round(chunk.core_start_sec, 3),
+            "core_end_sec": round(chunk.core_end_sec, 3),
+            "window_start_sec": round(chunk.window_start_sec, 3),
+            "window_end_sec": round(chunk.window_end_sec, 3),
+            "core_frame_count": len(chunk.core_frames),
+            "total_frame_count": len(chunk.frames),
+            "cut_reason": chunk.cut_reason,
+        },
+    }
+
+
+def _execute_chunk_plans(
+    ingest: IngestResult,
+    chunk_plans: list[ChunkPlan],
+    profile: dict[str, Any],
+    *,
+    active_model: str,
+    base_url: str,
+    api_key: str,
+    timeout_sec: float | None = None,
+    max_concurrency: int | None = None,
+    use_cache: bool = True,
+    cache_namespace: str = "",
+    selected_indices: set[int] | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any]]:
+    """Run (or resume from atomic cache) selected chunks using ONE fixed primary model."""
+
+    def report(stage: str, pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(stage, pct, msg)
+
+    total_chunks = len(chunk_plans)
+    target_plans = [
+        cp for cp in chunk_plans if (selected_indices is None or cp.index in selected_indices)
+    ]
+    if not target_plans:
+        raise ValueError("未选择任何有效分段")
+
+    source_fp = build_source_fingerprint(ingest.guide_id, ingest.subtitles_text, ingest.frames)
+    ns = sanitize_namespace(cache_namespace or active_model)
+    cdir = chunk_cache_dir(ingest.guide_id)
+
+    results: dict[int, dict[str, Any]] = {}
+    pending: list[dict[str, Any]] = []
+    cache_stats: dict[str, Any] = {
+        "model": active_model,
+        "namespace": ns,
+        "cache_dir": str(cdir),
+        "total_target_chunks": len(target_plans),
+        "cache_hits": [],
+        "cache_misses": {},
+        "executed_chunks": [],
+        "failed_chunks": {},
+    }
+
+    for cp in target_plans:
+        prep = _prepare_chunk_inputs(
+            ingest,
+            cp,
+            total_chunks,
+            profile,
+            source_fingerprint=source_fp,
+            model=active_model,
+        )
+        cpath = chunk_cache_file(cdir, cp.index, namespace=ns)
+        prep["cache_path"] = cpath
+
+        if use_cache:
+            lookup = load_valid_chunk_cache(
+                cpath,
+                expected_cache_key=prep["cache_key"],
+                expected_chunk_index=cp.index,
+                payload_validator=_validate_planner_payload,
+            )
+            if lookup.hit and lookup.entry is not None:
+                results[cp.index] = {
+                    "payload": lookup.entry["payload"],
+                    "model_used": str(lookup.entry.get("model_used") or active_model),
+                    "usage": lookup.entry.get("usage"),
+                    "elapsed_sec": lookup.entry.get("elapsed_sec"),
+                    "from_cache": True,
+                    "cache_key": prep["cache_key"],
+                }
+                cache_stats["cache_hits"].append(cp.index)
+                continue
+            cache_stats["cache_misses"][cp.index] = lookup.reason
+        else:
+            cache_stats["cache_misses"][cp.index] = "cache_disabled"
+
+        pending.append(prep)
+
+    if cache_stats["cache_hits"]:
+        report(
+            "planning",
+            74,
+            f"续跑命中 {len(cache_stats['cache_hits'])}/{len(target_plans)} 段本地有效缓存，仅补跑缺失/失效的 {len(pending)} 段...",
+        )
+
+    if not pending:
+        return results, cache_stats
+
+    done_count = len(results)
+    done_lock = threading.Lock()
+    workers = max(
+        1,
+        min(
+            int(max_concurrency if max_concurrency is not None else config.PLANNER_MAX_CONCURRENCY),
+            3,
+            len(pending),
+        ),
+    )
+
+    def _run_one(prep: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cp: ChunkPlan = prep["chunk"]
+        if len(pending) == 1 and total_chunks == 1:
+            report("planning", 78, f"等待主模型（{active_model.split(':')[-1]}）看图写攻略...")
+        # Encode images lazily ONLY for chunks that missed cache
+        user_content = _build_user_content_for_frames(
+            ingest=ingest,
+            frames=cp.frames,
+            profile=profile,
+            subtitles_slice=cp.subtitle_slice,
+            part_label=prep["part_label"],
+            core_range_label=prep["core_range_label"],
+            context_before_paths=prep["ctx_before_paths"],
+            context_after_paths=prep["ctx_after_paths"],
+        )
+        payload, meta = _call_vision_model_with_meta(
+            active_model,
+            prep["system_prompt"],
+            user_content,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_sec=timeout_sec,
+        )
+        # Strict validation already succeeded inside _call_vision_model_with_meta; atomically cache immediately
+        if use_cache:
+            save_chunk_cache(
+                prep["cache_path"],
+                cache_key=prep["cache_key"],
+                chunk_index=cp.index,
+                model_used=active_model,
+                payload=payload,
+                range_info=prep["range_info"],
+                usage=meta.get("usage"),
+                elapsed_sec=meta.get("elapsed_sec"),
+            )
+        return cp.index, {
+            "payload": payload,
+            "model_used": active_model,
+            "usage": meta.get("usage"),
+            "elapsed_sec": meta.get("elapsed_sec"),
+            "attempts": meta.get("attempts", 1),
+            "from_cache": False,
+            "cache_key": prep["cache_key"],
+        }
+
+    errors: list[tuple[int, Exception]] = []
+    if workers == 1:
+        for prep in pending:
+            cp_idx = prep["chunk"].index
+            try:
+                idx, rec = _run_one(prep)
+                results[idx] = rec
+                cache_stats["executed_chunks"].append(idx)
+                done_count += 1
+                pct = 75 + int(round((done_count / len(target_plans)) * 13))
+                report("planning", pct, f"已完成 {done_count}/{len(target_plans)} 段拆解...")
+            except Exception as exc:
+                safe_exc = redact_secret(str(exc), api_key)
+                cache_stats["failed_chunks"][cp_idx] = safe_exc
+                errors.append((cp_idx, exc))
+                break  # Fail fast without burning extra quota
+    else:
+        report("planning", 75, f"并发请求主模型（{active_model.split(':')[-1]}，并发 {workers}）补齐 {len(pending)} 段...")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_run_one, prep): prep["chunk"].index for prep in pending}
+            for fut in as_completed(futs):
+                cp_idx = futs[fut]
+                try:
+                    idx, rec = fut.result()
+                    with done_lock:
+                        results[idx] = rec
+                        cache_stats["executed_chunks"].append(idx)
+                        done_count += 1
+                        pct = 75 + int(round((done_count / len(target_plans)) * 13))
+                    report("planning", pct, f"已完成 {done_count}/{len(target_plans)} 段拆解...")
+                except Exception as exc:
+                    safe_exc = redact_secret(str(exc), api_key)
+                    with done_lock:
+                        cache_stats["failed_chunks"][cp_idx] = safe_exc
+                        errors.append((cp_idx, exc))
+                    # Cancel not-yet-started futures immediately on auth failure (401/403)
+                    if "鉴权失败" in safe_exc or "HTTP 401" in safe_exc or "HTTP 403" in safe_exc:
+                        for pending_fut in futs:
+                            pending_fut.cancel()
+
+    if errors:
+        errors.sort(key=lambda x: x[0])
+        first_idx, first_exc = errors[0]
+        safe_err = redact_secret(str(first_exc), api_key)
+        saved_cnt = len(results)
+        hint = (
+            f"（已完成并本地缓存 {saved_cnt}/{len(target_plans)} 段，下次续跑将自动复用有效缓存，不会发布残缺笔记）"
+            if use_cache and saved_cnt > 0
+            else ""
+        )
+        raise RuntimeError(f"第 {first_idx}/{total_chunks} 段视觉模型备课失败：{safe_err}{hint}")
+
+    return results, cache_stats
+
+
+def plan_chunks_subset(
+    ingest: IngestResult,
+    chunk_indices: set[int] | list[int],
+    *,
+    profile_id: str | None = None,
+    model_override: str | None = None,
+    timeout_sec: float | None = None,
+    max_concurrency: int | None = None,
+    use_cache: bool = True,
+    cache_namespace: str = "",
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Plan only selected formal chunks (caching each validated chunk atomically for later reuse)."""
+    effective_pid = (
+        ingest.resolved_profile_id
+        if (not profile_id or profile_id.strip().lower() == "auto")
+        else profile_id
+    )
+    profile = load_profile(effective_pid)
+    chunk_plans = plan_adaptive_chunks(
+        ingest.frames,
+        ingest.subtitles_text,
+        ingest.frame_ocr,
+        ingest.duration_sec,
+    )
+    runtime = get_runtime_settings()
+    active_model = str(model_override or runtime.planner_model).strip()
+    results, cache_stats = _execute_chunk_plans(
+        ingest,
+        chunk_plans,
+        profile,
+        active_model=active_model,
+        base_url=runtime.base_url,
+        api_key=runtime.api_key,
+        timeout_sec=timeout_sec,
+        max_concurrency=max_concurrency,
+        use_cache=use_cache,
+        cache_namespace=cache_namespace,
+        selected_indices={int(i) for i in chunk_indices},
+        progress_cb=progress_cb,
+    )
+    return {
+        "profile_id": str(profile.get("id", effective_pid)),
+        "model_used": active_model,
+        "chunk_plans": chunk_plans,
+        "results": results,
+        "cache_stats": cache_stats,
+    }
+
+
 def plan_guide(
     ingest: IngestResult,
     profile_id: str | None = None,
     progress_cb: ProgressCallback | None = None,
     enable_review: bool = True,
+    *,
+    model_override: str | None = None,
+    reviewer_model_override: str | None = None,
+    review_sample_count: int = 0,
+    timeout_sec: float | None = None,
+    max_concurrency: int | None = None,
+    use_cache: bool = True,
+    cache_namespace: str = "",
+    run_report_out: dict[str, Any] | None = None,
 ) -> Guide:
-    """Ask DeepSeek via local magpie gateway to turn subtitles + keyframes + panel OCR into a Guide."""
+    """Turn subtitles + keyframes + panel OCR into a validated Guide with adaptive chunking & atomic resume cache."""
 
     def report(stage: str, pct: int, msg: str) -> None:
         if progress_cb:
@@ -589,108 +1079,52 @@ def plan_guide(
     profile = load_profile(effective_pid)
     sw_name = f"{profile.get('name', 'Software')} {profile.get('version', '')}".strip()
 
-    chunks = _split_frame_chunks(ingest.frames)
-    total_chunks = len(chunks)
+    chunk_plans = plan_adaptive_chunks(
+        ingest.frames,
+        ingest.subtitles_text,
+        ingest.frame_ocr,
+        ingest.duration_sec,
+    )
+    total_chunks = len(chunk_plans)
     if total_chunks == 1:
         report(
             "planning",
             72,
-            f"已准备好 {len(ingest.frames)} 帧拼图与参数面板特写，发送给大肥鱼...",
+            f"已准备好 {len(ingest.frames)} 帧拼图与参数面板特写，准备发送给主模型...",
         )
     else:
         report(
             "planning",
             72,
-            f"视频较长（{len(ingest.frames)} 帧），自动拆分为 {total_chunks} 段防超时并发备课...",
+            f"视频共 {len(ingest.frames)} 帧（{format_timestamp(ingest.duration_sec)}），自适应切分为 {total_chunks} 段（目标约 5 分钟/段）...",
         )
 
     runtime = get_runtime_settings()
-    primary_model = runtime.planner_model
-    if runtime.strict_channel_lock or FALLBACK_VISION_MODEL == primary_model:
-        candidate_models: tuple[str, ...] = (primary_model,)
-    else:
-        candidate_models = (primary_model, FALLBACK_VISION_MODEL)
+    active_model = str(model_override or runtime.planner_model).strip()
 
-    all_raw_steps: list[GuideStep] = []
+    chunk_results, cache_stats = _execute_chunk_plans(
+        ingest,
+        chunk_plans,
+        profile,
+        active_model=active_model,
+        base_url=runtime.base_url,
+        api_key=runtime.api_key,
+        timeout_sec=timeout_sec,
+        max_concurrency=max_concurrency,
+        use_cache=use_cache,
+        cache_namespace=cache_namespace,
+        selected_indices=None,
+        progress_cb=progress_cb,
+    )
+
     summaries: list[str] = []
     prereqs: list[str] = []
     model_warnings: list[str] = []
-    model_used = primary_model
-    warn_lock = threading.Lock()
-    done_chunks = [0]
+    chunk_steps_map: dict[int, list[GuideStep]] = {}
 
-    def _plan_one_chunk(c_idx: int, frame_chunk: list[ExtractedFrame]) -> tuple[int, dict[str, Any], str]:
-        chunk_note = ""
-        if total_chunks > 1:
-            overlap_hint = "（前 1~2 帧仅作承上启下的上下文参考，若操作已在上一段完成请勿重复输出。）" if c_idx > 1 else ""
-            chunk_note = (
-                f"当前正在拆解整期教程的第 {c_idx}/{total_chunks} 段"
-                f"（时间范围 {frame_chunk[0].timestamp_label}~{frame_chunk[-1].timestamp_label}），"
-                f"只需输出本时间段内的操作步骤，不要编造其他时段的内容。{overlap_hint}"
-            )
-        system_prompt = _build_system_prompt(profile, chunk_note=chunk_note)
-
-        if total_chunks == 1:
-            sub_slice = ingest.subtitles_text
-        else:
-            sub_slice = _slice_subtitles_for_window(
-                ingest.subtitles_text,
-                frame_chunk[0].timestamp_sec,
-                frame_chunk[-1].timestamp_sec,
-            )
-
-        part_label = f"第 {c_idx}/{total_chunks} 段" if total_chunks > 1 else ""
-        user_content = _build_user_content_for_frames(
-            ingest=ingest,
-            frames=frame_chunk,
-            profile=profile,
-            subtitles_slice=sub_slice,
-            part_label=part_label,
-        )
-
-        last_err: Exception | None = None
-        for m_idx, model in enumerate(candidate_models):
-            try:
-                if total_chunks == 1:
-                    label = "大肥鱼主模型" if m_idx == 0 else "备用视觉模型"
-                    report("planning", 78 + m_idx * 8, f"等待{label}（{model.split(':')[-1]}）看图写攻略...")
-                parsed_obj = _call_vision_model(
-                    model,
-                    system_prompt,
-                    user_content,
-                    base_url=runtime.base_url,
-                    api_key=runtime.api_key,
-                )
-                return c_idx, parsed_obj, model
-            except Exception as exc:
-                last_err = exc
-                if m_idx == 0 and len(candidate_models) > 1:
-                    safe_exc = redact_secret(str(exc), runtime.api_key)
-                    warn_msg = f"主力模型调用异常（{safe_exc}），已自动切换备用视觉模型完成备课。"
-                    with warn_lock:
-                        if warn_msg not in ingest.warnings:
-                            ingest.warnings.append(warn_msg)
-        safe_last = redact_secret(str(last_err), runtime.api_key)
-        raise RuntimeError(f"第 {c_idx}/{total_chunks} 段视觉模型备课失败：{safe_last}")
-
-    chunk_results: dict[int, tuple[dict[str, Any], str]] = {}
-    if total_chunks == 1:
-        _, parsed_one, used_one = _plan_one_chunk(1, chunks[0])
-        chunk_results[1] = (parsed_one, used_one)
-    else:
-        report("planning", 75, f"同时并发请求大肥鱼拆解全部 {total_chunks} 段（提速 3 倍）...")
-        with ThreadPoolExecutor(max_workers=min(3, total_chunks)) as pool:
-            futs = {pool.submit(_plan_one_chunk, idx, ch): idx for idx, ch in enumerate(chunks, start=1)}
-            for fut in as_completed(futs):
-                c_idx, parsed_obj, used_m = fut.result()
-                chunk_results[c_idx] = (parsed_obj, used_m)
-                done_chunks[0] += 1
-                pct = 75 + int(round((done_chunks[0] / total_chunks) * 18))
-                report("planning", pct, f"已完成 {done_chunks[0]}/{total_chunks} 段拆解...")
-
-    for c_idx in range(1, total_chunks + 1):
-        parsed, used_m = chunk_results[c_idx]
-        model_used = used_m
+    for cp in chunk_plans:
+        rec = chunk_results[cp.index]
+        parsed = rec["payload"]
         s_txt = str(parsed.get("summary", "")).strip()
         if s_txt and s_txt not in summaries:
             summaries.append(s_txt)
@@ -703,12 +1137,21 @@ def plan_guide(
             if ws and ws not in model_warnings:
                 model_warnings.append(ws)
 
+        c_steps: list[GuideStep] = []
         for raw in parsed.get("steps") or []:
             if not isinstance(raw, dict):
                 continue
-            all_raw_steps.append(GuideStep.from_dict(raw, default_index=len(all_raw_steps) + 1))
+            c_steps.append(GuideStep.from_dict(raw, default_index=len(c_steps) + 1))
+        chunk_steps_map[cp.index] = c_steps
 
-    steps = _sanitize_steps(all_raw_steps, ingest.frames)
+    merged_steps, merge_audit = merge_and_audit_chunks(
+        chunk_plans,
+        chunk_steps_map,
+        ingest.frames,
+        ingest.duration_sec,
+    )
+    # Keep merge_audit 100% consistent with final guide.steps (dedupe already performed in merge_and_audit_chunks)
+    steps = _sanitize_steps(merged_steps, ingest.frames, dedupe=False)
     if not steps:
         raise RuntimeError("模型未能从视频中拆出有效操作步骤，请换一条清晰的操作类教程重试。")
 
@@ -716,6 +1159,14 @@ def plan_guide(
     for w in model_warnings:
         if w not in combined_warnings:
             combined_warnings.append(w)
+    if merge_audit.get("empty_chunks"):
+        w_empty = f"合并检查提示：第 {', '.join(str(i) for i in merge_audit['empty_chunks'])} 段归属步骤为空，建议复核是否存在漏步。"
+        if w_empty not in combined_warnings:
+            combined_warnings.append(w_empty)
+    if int(merge_audit.get("unresolved_dependency_count") or 0) > 0:
+        w_dep = f"合并检查提示：检测到 {merge_audit['unresolved_dependency_count']} 处跨段上游节点依赖未在更早步骤显式出现，建议复核连线衔接。"
+        if w_dep not in combined_warnings:
+            combined_warnings.append(w_dep)
 
     final_summary = summaries[0] if len(summaries) == 1 else "；".join(summaries[:2])
 
@@ -727,7 +1178,7 @@ def plan_guide(
         source_url=ingest.source_url,
         uploader=ingest.uploader,
         duration_sec=ingest.duration_sec,
-        model_used=model_used,
+        model_used=active_model,
         subtitle_source=ingest.subtitle_source,
         summary=final_summary,
         prerequisites=prereqs,
@@ -735,7 +1186,41 @@ def plan_guide(
         steps=steps,
     )
 
-    report("saving", 88, "初稿已生成，正在写入本地帧与草稿...")
+    if run_report_out is not None:
+        run_report_out.clear()
+        run_report_out.update(
+            {
+                "model_used": active_model,
+                "total_chunks": total_chunks,
+                "chunk_plans": [
+                    {
+                        "index": cp.index,
+                        "core_start_sec": cp.core_start_sec,
+                        "core_end_sec": cp.core_end_sec,
+                        "core_frames": len(cp.core_frames),
+                        "total_frames": len(cp.frames),
+                        "core_subtitle_chars": cp.core_subtitle_chars,
+                        "core_ocr_chars": cp.core_ocr_chars,
+                        "estimated_output_tokens": cp.estimated_output_tokens,
+                        "cut_reason": cp.cut_reason,
+                    }
+                    for cp in chunk_plans
+                ],
+                "cache_stats": cache_stats,
+                "chunk_telemetry": {
+                    idx: {
+                        "from_cache": rec.get("from_cache"),
+                        "elapsed_sec": rec.get("elapsed_sec"),
+                        "usage": rec.get("usage"),
+                        "attempts": rec.get("attempts", 1),
+                    }
+                    for idx, rec in sorted(chunk_results.items())
+                },
+                "merge_audit": merge_audit,
+            }
+        )
+
+    report("saving", 88, "全部片段校验通过并合并完成，正在写入本地帧与草稿...")
     if ingest.staging_frames_dir and ingest.staging_frames_dir.exists():
         final_frames_dir = ingest.guide_folder / "frames"
         if final_frames_dir.exists():
@@ -751,6 +1236,9 @@ def plan_guide(
             video_path=ingest.video_path,
             subtitles_text=ingest.subtitles_text,
             progress_cb=progress_cb,
+            reviewer_model_override=reviewer_model_override,
+            sample_extra_count=review_sample_count,
+            timeout_sec=timeout_sec,
         )
 
     score_txt = f" · 质检 {guide.audit['score']} 分" if guide.audit.get("score") is not None else ""

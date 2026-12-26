@@ -13,21 +13,20 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
-from config import (
-    FRAME_JPEG_QUALITY,
-    REVIEWER_FALLBACK_MODEL,
-    WORK_DIR,
-)
+import config
+from config import REVIEWER_FALLBACK_MODEL
 from core.frame_ocr import extract_panel_text
-from core.guide_store import guide_dir, save_guide
+from core.guide_store import guide_dir, load_guide, save_guide
 from core.ingest import ExtractedFrame, _ffmpeg_exe, _find_cached_video
 from core.json_parse import JsonParseError, extract_json_object
 from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
@@ -53,7 +52,7 @@ def _locate_video_for_guide(guide: Guide, explicit_video_path: Path | None = Non
         if p.exists() and p.is_file():
             return p
     # Check cached download dir
-    dl_dir = WORK_DIR / "downloads" / guide.id
+    dl_dir = Path(config.WORK_DIR) / "downloads" / guide.id
     return _find_cached_video(dl_dir)
 
 
@@ -68,7 +67,7 @@ def _grab_targeted_frames(
         return []
     frames_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = _ffmpeg_exe()
-    qscale = max(2, min(8, int(round((100 - FRAME_JPEG_QUALITY) / 4))))
+    qscale = max(2, min(8, int(round((100 - int(config.FRAME_JPEG_QUALITY)) / 4))))
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
     # Deduplicate timestamps within 1.5s of each other
@@ -216,16 +215,18 @@ def _call_reviewer_model(
     *,
     base_url: str | None = None,
     api_key: str | None = None,
+    timeout_sec: float | None = None,
 ) -> tuple[dict[str, Any], int, str]:
     runtime = get_runtime_settings() if (base_url is None or api_key is None) else None
     eff_base_url = (base_url if base_url is not None else runtime.base_url).rstrip("/")
     eff_api_key = api_key if api_key is not None else runtime.api_key
+    read_timeout = float(timeout_sec if timeout_sec is not None else max(180.0, float(config.PLANNER_HTTP_TIMEOUT)))
 
     base_messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
     ]
-    timeout = httpx.Timeout(95.0, connect=10.0)
+    timeout = httpx.Timeout(read_timeout, connect=min(15.0, read_timeout))
     last_parse_err = ""
 
     # Controlled retry: at most 1 extra attempt ONLY when HTTP 200 fails JSON/schema validation
@@ -311,8 +312,13 @@ def review_and_enrich_guide(
     video_path: Path | None = None,
     subtitles_text: str = "",
     progress_cb: ProgressCallback | None = None,
+    *,
+    reviewer_model_override: str | None = None,
+    sample_extra_count: int = 0,
+    sample_seed: int = 42,
+    timeout_sec: float | None = None,
 ) -> Guide:
-    """Run cross-model QA (Kimi / GLM) + targeted frame resampling to patch gaps and clear reviews."""
+    """Run cross-model QA + targeted/random-sampled frame resampling without auto-upgrading to Pro."""
 
     def report(stage: str, pct: int, msg: str) -> None:
         if progress_cb:
@@ -328,22 +334,36 @@ def review_and_enrich_guide(
                 subtitles_text = raw_sub
 
     flagged, gaps = _find_audit_targets(guide)
+    flagged_indices = {s.index for s in flagged}
+    sampled_steps: list[GuideStep] = []
+    if sample_extra_count > 0:
+        unflagged = [s for s in guide.steps if s.index not in flagged_indices]
+        if unflagged:
+            rng = random.Random(f"{guide.id}:{sample_seed}")
+            k = min(int(sample_extra_count), len(unflagged))
+            sampled_steps = sorted(rng.sample(unflagged, k), key=lambda x: x.index)
+
     resolved_video = _locate_video_for_guide(guide, video_path)
 
-    # 1. Targeted frame resampling around flagged steps & large time gaps
+    # 1. Targeted frame resampling around flagged steps, large time gaps, and optional random spot-check samples
     extra_frames: list[ExtractedFrame] = []
-    if resolved_video is not None and (flagged or gaps):
+    if resolved_video is not None and (flagged or gaps or sampled_steps):
         report(
             "reviewing",
             89,
-            f"质检官发现 {len(flagged)} 处待核对与 {len(gaps)} 处时间空档，正在精准补拍高清帧...",
+            f"质检官发现 {len(flagged)} 处待核对、{len(gaps)} 处时间空档及 {len(sampled_steps)} 处抽样复核点，正在补拍高清帧...",
         )
         wanted_ts: list[float] = []
-        for s in flagged[:4]:
+        # Reserve explicit budget for random spot-check samples so flagged/gaps never crowd them out of the 12-frame cap
+        flagged_quota = 3 if sampled_steps else 4
+        gaps_quota = 2 if sampled_steps else 3
+        for s in flagged[:flagged_quota]:
             wanted_ts.append(max(1.0, s.timestamp_sec - 2.2))
             wanted_ts.append(s.timestamp_sec + 2.2)
-        for t1, t2 in gaps[:3]:
+        for t1, t2 in gaps[:gaps_quota]:
             wanted_ts.append((t1 + t2) / 2.0)
+        for s in sampled_steps[:4]:
+            wanted_ts.append(max(0.5, s.timestamp_sec))
         extra_frames = _grab_targeted_frames(
             resolved_video,
             wanted_ts,
@@ -417,10 +437,15 @@ def review_and_enrich_guide(
         if flagged
         else "无待核对步骤"
     )
+    sampled_desc = (
+        ", ".join(f"#{s.index}({s.timestamp_label})" for s in sampled_steps)
+        if sampled_steps
+        else "无额外随机抽检"
+    )
 
     intro = (
         f"教程标题：{guide.title}（软件卡带：{guide.software_name}，总时长 {format_timestamp(guide.duration_sec)}）\n"
-        f"初稿步骤数：{len(guide.steps)} | 初稿标黄步骤：{flagged_desc} | 较大时间间隔：{gap_desc}\n\n"
+        f"初稿步骤数：{len(guide.steps)} | 初稿标黄步骤：{flagged_desc} | 随机抽检步骤：{sampled_desc} | 较大时间间隔：{gap_desc}\n\n"
         f"【完整字幕（用来核对是否漏步）】\n{sub_preview or '（无字幕）'}\n\n"
         f"【当前初稿步骤清单】\n{_build_draft_digest(guide)}\n\n"
         f"【补拍帧本地面板 OCR 文字】\n{chr(10).join(extra_ocr_lines) if extra_ocr_lines else '（无新增补拍帧或未检出面板文字）'}\n\n"
@@ -447,8 +472,10 @@ def review_and_enrich_guide(
             user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
     runtime = get_runtime_settings()
-    primary_reviewer = runtime.reviewer_model
-    if runtime.strict_channel_lock or REVIEWER_FALLBACK_MODEL == primary_reviewer:
+    override_model = str(reviewer_model_override or "").strip()
+    primary_reviewer = override_model or runtime.reviewer_model
+    # Never auto-upgrade to Pro or switch model when explicit override or strict_channel_lock is active
+    if override_model or runtime.strict_channel_lock or REVIEWER_FALLBACK_MODEL == primary_reviewer:
         candidate_reviewers: tuple[str, ...] = (primary_reviewer,)
     else:
         candidate_reviewers = (primary_reviewer, REVIEWER_FALLBACK_MODEL)
@@ -458,6 +485,7 @@ def review_and_enrich_guide(
     validated_coverage_note = ""
     reviewer_used = primary_reviewer
     last_err: Exception | None = None
+    t_rev0 = time.perf_counter()
 
     for idx, model in enumerate(candidate_reviewers):
         try:
@@ -469,11 +497,13 @@ def review_and_enrich_guide(
                 user_content,
                 base_url=runtime.base_url,
                 api_key=runtime.api_key,
+                timeout_sec=timeout_sec,
             )
             reviewer_used = model
             break
         except Exception as exc:
             last_err = exc
+    rev_elapsed = round(time.perf_counter() - t_rev0, 2)
 
     if parsed is None or validated_score is None:
         safe_err = redact_secret(str(last_err or "未知原因"), runtime.api_key)
@@ -487,6 +517,8 @@ def review_and_enrich_guide(
             "added_count": 0,
             "removed_count": 0,
             "extra_frames_count": len(extra_frames),
+            "sampled_step_indices": [s.index for s in sampled_steps],
+            "elapsed_sec": rev_elapsed,
             "remaining_issues": [],
         }
         save_guide(guide)
@@ -595,6 +627,8 @@ def review_and_enrich_guide(
         "added_count": added_count,
         "removed_count": removed_count,
         "extra_frames_count": len(extra_frames),
+        "sampled_step_indices": [s.index for s in sampled_steps],
+        "elapsed_sec": rev_elapsed,
         "remaining_issues": [
             str(x).strip()
             for x in (parsed.get("remaining_issues") or [])
@@ -609,3 +643,28 @@ def review_and_enrich_guide(
     )
     save_guide(guide)
     return guide
+
+
+def resume_review_guide(
+    guide_id: str,
+    *,
+    video_path: Path | None = None,
+    subtitles_text: str = "",
+    reviewer_model_override: str | None = None,
+    sample_extra_count: int = 0,
+    sample_seed: int = 42,
+    timeout_sec: float | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> Guide:
+    """Independently run or resume cross-model review on an already persisted guide without re-running planner."""
+    guide = load_guide(guide_id)
+    return review_and_enrich_guide(
+        guide,
+        video_path=video_path,
+        subtitles_text=subtitles_text,
+        progress_cb=progress_cb,
+        reviewer_model_override=reviewer_model_override,
+        sample_extra_count=sample_extra_count,
+        sample_seed=sample_seed,
+        timeout_sec=timeout_sec,
+    )

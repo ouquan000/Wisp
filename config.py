@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -34,10 +35,29 @@ CONTACT_SHEET_TILE_SIZE = (720, 405)
 PANEL_CROP_TILE_SIZE = (460, 480)
 FRAME_JPEG_QUALITY = 86
 
-# 模型接口请求超时（秒）与分段规划参数
-PLANNER_HTTP_TIMEOUT = 110.0
+def _env_positive_float(name: str, default: float) -> float:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0.0 else default
+    except ValueError:
+        return default
+
+
+# 模型接口请求超时（秒，可经环境变量 WISP_PLANNER_HTTP_TIMEOUT 覆盖，初值 240s 保留深度思考基线）与分段规划参数
+PLANNER_HTTP_TIMEOUT = _env_positive_float("WISP_PLANNER_HTTP_TIMEOUT", 240.0)
 PLANNER_CHUNK_FRAMES = 12
 PLANNER_CHUNK_OVERLAP = 2
+PLANNER_CHUNK_TARGET_SEC = 300.0   # 目标约 5 分钟
+PLANNER_CHUNK_MAX_SEC = 600.0      # 单段不超过 10 分钟
+PLANNER_CHUNK_MIN_SEC = 45.0       # 极密集段保护下限
+PLANNER_CHUNK_MAX_FRAMES = 10      # 密集段按图像/特写密度提前切短
+PLANNER_CHUNK_MAX_SUB_CHARS = 4500
+PLANNER_CHUNK_MAX_OCR_CHARS = 4500
+PLANNER_CHUNK_MAX_EST_OUTPUT_TOKENS = 3200
+PLANNER_MAX_CONCURRENCY = 3        # 单轮有界并发上限（遵守 WB <=3 红线）
 
 # 本地硬字幕提取参数（无外挂字幕时自动触发）
 HARD_SUB_MAX_SAMPLES = 150

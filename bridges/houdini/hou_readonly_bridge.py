@@ -892,7 +892,21 @@ def _build_handler_class(
                 return None, "JSON payload must be an object"
             return parsed, None
 
+        def _drain_small_body(self) -> None:
+            raw_len = self.headers.get("Content-Length", "0").strip()
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                return
+            if 0 < content_length <= MAX_REQUEST_BODY_BYTES:
+                try:
+                    self.rfile.read(content_length)
+                except Exception:
+                    pass
+
         def _reject_disallowed(self) -> None:
+            # Drain small unread body before Connection: close so Windows loopback doesn't emit TCP RST (WinError 10053)
+            self._drain_small_body()
             path = self._clean_path()
             if path in ("/health", "/snapshot", "/parm_folder_state"):
                 self._send_json(405, {"ok": False, "error": "method not allowed on read-only endpoint"})
