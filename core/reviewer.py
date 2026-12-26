@@ -12,6 +12,7 @@ high-res frames around flagged steps & time gaps:
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import sys
@@ -28,12 +29,12 @@ from config import (
 from core.frame_ocr import extract_panel_text
 from core.guide_store import guide_dir, save_guide
 from core.ingest import ExtractedFrame, _ffmpeg_exe, _find_cached_video
+from core.json_parse import JsonParseError, extract_json_object
 from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
 from core.models import Guide, GuideStep, StepParam, format_timestamp
 from core.planner import (
     _build_contact_sheets,
     _build_panel_detail_sheets,
-    _extract_json_object,
     _sanitize_steps,
 )
 from core.profiles import load_profile
@@ -155,6 +156,59 @@ def _build_draft_digest(guide: Guide) -> str:
     return "\n".join(lines)
 
 
+def _validate_reviewer_payload(parsed: dict[str, Any]) -> tuple[dict[str, Any], int, str]:
+    """Validate reviewer JSON strictly; never default missing/invalid score to 90."""
+    if not isinstance(parsed, dict):
+        raise JsonParseError("质检返回顶层不是 JSON 对象")
+
+    if "score" not in parsed or parsed["score"] is None or isinstance(parsed["score"], bool):
+        raise JsonParseError("质检返回缺少必需数值字段 score")
+    try:
+        raw_score = float(parsed["score"])
+    except Exception as exc:
+        raise JsonParseError(f"质检返回 score 不是有效数字（{parsed.get('score')!r}）") from exc
+    if not math.isfinite(raw_score) or raw_score < 0.0 or raw_score > 100.0:
+        raise JsonParseError(f"质检返回 score 超出 0~100 有效范围（{parsed.get('score')!r}）")
+    score = int(round(raw_score))
+
+    raw_note = parsed.get("coverage_note")
+    coverage_note = raw_note.strip() if isinstance(raw_note, str) else ""
+    if not coverage_note:
+        raise JsonParseError("质检返回缺少必需非空文本字段 coverage_note")
+
+    for list_key in ("patches", "remove_indices", "add_steps", "remaining_issues"):
+        if list_key in parsed and parsed[list_key] is not None and not isinstance(parsed[list_key], list):
+            raise JsonParseError(f"质检返回字段 {list_key} 必须为数组")
+
+    for i, raw_add in enumerate(parsed.get("add_steps") or [], start=1):
+        if not isinstance(raw_add, dict):
+            raise JsonParseError(f"质检返回 add_steps 第 {i} 项不是对象")
+        raw_title = raw_add.get("title")
+        raw_instr = raw_add.get("instruction")
+        if not isinstance(raw_title, str) or not raw_title.strip() or not isinstance(raw_instr, str) or not raw_instr.strip():
+            raise JsonParseError(f"质检返回 add_steps 第 {i} 项缺少必需非空 title 或 instruction")
+        if "timestamp_sec" in raw_add and raw_add["timestamp_sec"] not in (None, ""):
+            if isinstance(raw_add["timestamp_sec"], bool):
+                raise JsonParseError(f"质检返回 add_steps 第 {i} 项 timestamp_sec 非数字")
+            try:
+                ts_val = float(raw_add["timestamp_sec"])
+            except Exception as exc:
+                raise JsonParseError(f"质检返回 add_steps 第 {i} 项 timestamp_sec 非数字") from exc
+            if not math.isfinite(ts_val):
+                raise JsonParseError(f"质检返回 add_steps 第 {i} 项 timestamp_sec 非有限数字")
+        if "index" in raw_add and raw_add["index"] not in (None, ""):
+            if isinstance(raw_add["index"], bool):
+                raise JsonParseError(f"质检返回 add_steps 第 {i} 项 index 非整数")
+            try:
+                int(raw_add["index"])
+            except Exception as exc:
+                raise JsonParseError(f"质检返回 add_steps 第 {i} 项 index 非整数") from exc
+        if "params" in raw_add and raw_add["params"] is not None and not isinstance(raw_add["params"], list):
+            raise JsonParseError(f"质检返回 add_steps 第 {i} 项 params 必须为数组")
+
+    return parsed, score, coverage_note
+
+
 def _call_reviewer_model(
     model: str,
     system_prompt: str,
@@ -162,41 +216,75 @@ def _call_reviewer_model(
     *,
     base_url: str | None = None,
     api_key: str | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int, str]:
     runtime = get_runtime_settings() if (base_url is None or api_key is None) else None
     eff_base_url = (base_url if base_url is not None else runtime.base_url).rstrip("/")
     eff_api_key = api_key if api_key is not None else runtime.api_key
 
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.1,
-    }
+    base_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
     timeout = httpx.Timeout(95.0, connect=10.0)
-    try:
-        with httpx.Client(trust_env=False, timeout=timeout) as client:
-            resp = client.post(
-                f"{eff_base_url}/chat/completions",
-                headers=build_auth_headers(eff_api_key),
-                json=payload,
-            )
-    except Exception as exc:
-        raise RuntimeError(f"质检模型请求失败：{redact_secret(str(exc), eff_api_key)}") from exc
+    last_parse_err = ""
 
-    if resp.status_code in (401, 403):
-        raise RuntimeError(
-            f"质检模型鉴权失败（HTTP {resp.status_code}），请前往「模型连接设置」检查授权 API Key。"
-        )
-    if resp.status_code != 200:
-        safe_body = redact_secret(resp.text[:240], eff_api_key)
-        raise RuntimeError(f"质检模型 HTTP {resp.status_code}：{safe_body}")
-    content = resp.json()["choices"][0]["message"]["content"]
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("质检模型返回为空")
-    return _extract_json_object(content)
+    # Controlled retry: at most 1 extra attempt ONLY when HTTP 200 fails JSON/schema validation
+    for attempt in range(2):
+        if attempt == 0:
+            messages = base_messages
+        else:
+            messages = [
+                *base_messages,
+                {
+                    "role": "user",
+                    "content": (
+                        f"你刚才的返回未能通过质检 JSON 校验（原因：{last_parse_err}）。"
+                        "请严格只输出一个纯 JSON 对象，必须包含 0~100 的数值 `score` 与非空 `coverage_note`，不要附加解释文字。"
+                    ),
+                },
+            ]
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.1,
+        }
+        try:
+            with httpx.Client(trust_env=False, timeout=timeout) as client:
+                resp = client.post(
+                    f"{eff_base_url}/chat/completions",
+                    headers=build_auth_headers(eff_api_key),
+                    json=payload,
+                )
+        except Exception as exc:
+            raise RuntimeError(f"质检模型请求失败：{redact_secret(str(exc), eff_api_key)}") from exc
+
+        if resp.status_code in (401, 403):
+            raise RuntimeError(
+                f"质检模型鉴权失败（HTTP {resp.status_code}），请前往「模型连接设置」检查授权 API Key。"
+            )
+        if resp.status_code != 200:
+            safe_body = redact_secret(resp.text[:240], eff_api_key)
+            raise RuntimeError(f"质检模型 HTTP {resp.status_code}：{safe_body}")
+
+        try:
+            content = resp.json()["choices"][0]["message"]["content"]
+        except Exception as exc:
+            last_parse_err = f"响应信封解析失败：{redact_secret(str(exc), eff_api_key)}"
+            if attempt == 0:
+                continue
+            raise RuntimeError(f"质检模型返回格式无效（重试后仍失败）：{last_parse_err}") from exc
+
+        try:
+            parsed = extract_json_object(content if isinstance(content, str) else "")
+            return _validate_reviewer_payload(parsed)
+        except JsonParseError as parse_exc:
+            last_parse_err = str(parse_exc)
+            if attempt == 0:
+                continue
+            raise RuntimeError(f"质检模型返回格式无效（重试后仍失败）：{last_parse_err}") from parse_exc
+
+    raise RuntimeError(f"质检模型返回格式无效：{last_parse_err}")
 
 
 def _load_all_guide_frames(gdir: Path) -> list[ExtractedFrame]:
@@ -366,6 +454,8 @@ def review_and_enrich_guide(
         candidate_reviewers = (primary_reviewer, REVIEWER_FALLBACK_MODEL)
 
     parsed: dict[str, Any] | None = None
+    validated_score: int | None = None
+    validated_coverage_note = ""
     reviewer_used = primary_reviewer
     last_err: Exception | None = None
 
@@ -373,7 +463,7 @@ def review_and_enrich_guide(
         try:
             short_m = model.split(":")[-1]
             report("reviewing", 92 + idx * 2, f"二号质检官（{short_m}）正在交叉核对字幕与补拍特写...")
-            parsed = _call_reviewer_model(
+            parsed, validated_score, validated_coverage_note = _call_reviewer_model(
                 model,
                 sys_prompt,
                 user_content,
@@ -385,12 +475,14 @@ def review_and_enrich_guide(
         except Exception as exc:
             last_err = exc
 
-    if parsed is None:
-        safe_err = redact_secret(str(last_err or ""), runtime.api_key)
+    if parsed is None or validated_score is None:
+        safe_err = redact_secret(str(last_err or "未知原因"), runtime.api_key)
         guide.audit = {
+            "status": "failed",
             "score": None,
             "reviewer_model": "",
-            "coverage_note": f"自动质检暂未联通（{safe_err}），可稍后在工作台点击「一键复检」。",
+            "error_reason": safe_err,
+            "coverage_note": f"自动质检失败（{safe_err}），未生成默认评分，可稍后在工作台点击「一键复检」。",
             "patched_count": 0,
             "added_count": 0,
             "removed_count": 0,
@@ -459,11 +551,13 @@ def review_and_enrich_guide(
         if changed:
             patched_count += 1
 
-    # 3. Apply duplicate removals (with safety cap <= 25% of steps)
+    # 3. Apply duplicate removals (with safety cap <= 25% of steps and never emptying the guide)
     raw_removals = parsed.get("remove_indices") or []
     remove_set: set[int] = set()
-    max_removable = max(1, len(guide.steps) // 4)
+    max_removable = min(max(0, len(guide.steps) - 1), max(1, len(guide.steps) // 4))
     for r in raw_removals:
+        if isinstance(r, bool):
+            continue
         try:
             ri = int(r)
             if ri in step_by_idx and len(remove_set) < max_removable:
@@ -474,30 +568,29 @@ def review_and_enrich_guide(
     kept_steps = [s for s in guide.steps if s.index not in remove_set]
     removed_count = len(guide.steps) - len(kept_steps)
 
-    # 4. Append genuinely missed steps
+    # 4. Append genuinely missed steps (strictly require non-empty title & instruction)
     added_count = 0
     for raw_add in (parsed.get("add_steps") or [])[:5]:
         if not isinstance(raw_add, dict):
             continue
-        new_step = GuideStep.from_dict(raw_add, default_index=len(kept_steps) + 1)
-        if not new_step.title or not new_step.instruction:
+        raw_title = str(raw_add.get("title") or "").strip() if isinstance(raw_add.get("title"), str) else ""
+        raw_instr = str(raw_add.get("instruction") or "").strip() if isinstance(raw_add.get("instruction"), str) else ""
+        if not raw_title or not raw_instr:
             continue
+        new_step = GuideStep.from_dict(raw_add, default_index=len(kept_steps) + 1)
         kept_steps.append(new_step)
         added_count += 1
 
     # 5. Re-sanitize, sort chronologically, and renumber cleanly
     guide.steps = _sanitize_steps(kept_steps, all_frames)
 
-    try:
-        score = int(round(float(parsed.get("score", 90))))
-        score = max(0, min(100, score))
-    except Exception:
-        score = 90
-
+    score = validated_score
     guide.audit = {
+        "status": "ok",
         "score": score,
         "reviewer_model": reviewer_used,
-        "coverage_note": str(parsed.get("coverage_note") or "双模型交叉质检完成。").strip(),
+        "error_reason": "",
+        "coverage_note": validated_coverage_note,
         "patched_count": patched_count,
         "added_count": added_count,
         "removed_count": removed_count,

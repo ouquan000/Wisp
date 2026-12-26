@@ -19,8 +19,13 @@ from typing import Any
 import httpx
 from PIL import Image
 
-from core.model_settings import build_auth_headers, get_runtime_settings
+from core.json_parse import JsonParseError, extract_json_object
+from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
 from core.profiles import list_profiles, load_profile, sanitize_profile_id, save_profile
+
+
+class ProfileAutoDetectError(RuntimeError):
+    """Raised when automatic software/domain detection fails instead of silently falling back to AE."""
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _PALETTE = (
@@ -147,15 +152,44 @@ def _normalize_new_profile(raw: dict[str, Any], existing_count: int) -> dict[str
 
 
 def _extract_json(raw_text: str) -> dict[str, Any]:
-    text = raw_text.strip()
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    if m:
-        text = m.group(1).strip()
-    else:
-        s, e = text.find("{"), text.rfind("}")
-        if s != -1 and e > s:
-            text = text[s : e + 1]
-    return json.loads(text)
+    return extract_json_object(raw_text)
+
+
+def _validate_profile_decision(parsed: dict[str, Any], existing_ids: set[str]) -> tuple[str, str]:
+    """Validate auto-profile JSON strictly without inventing missing fields."""
+    raw_mode = parsed.get("mode")
+    if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("existing", "create"):
+        raise JsonParseError(
+            f"缺少或无效的 mode 字段（期望 'existing' 或 'create'，实际为 {raw_mode!r}）"
+        )
+    mode = raw_mode.strip().lower()
+    if mode == "existing":
+        raw_pid = parsed.get("profile_id")
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
+            raise JsonParseError("mode='existing' 时缺少必需字符串字段 profile_id")
+        pid = raw_pid.strip().lower()
+        if pid not in existing_ids:
+            raise JsonParseError(f"profile_id={pid!r} 不在已有卡带列表中")
+        return mode, pid
+
+    raw_prof = parsed.get("profile")
+    if not isinstance(raw_prof, dict) or not raw_prof:
+        raise JsonParseError("mode='create' 时缺少必需字段 profile 对象")
+    raw_name = raw_prof.get("name")
+    raw_id = raw_prof.get("id")
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise JsonParseError("mode='create' 时 profile.name 必须为字符串")
+    if raw_id is not None and not isinstance(raw_id, str):
+        raise JsonParseError("mode='create' 时 profile.id 必须为字符串")
+    clean_name = (raw_name or "").strip()
+    clean_id = (raw_id or "").strip()
+    if not clean_name and not clean_id:
+        raise JsonParseError("mode='create' 时 profile 缺少有效的 id 或 name 字段")
+    if not clean_name:
+        sanitized = sanitize_profile_id(clean_id)
+        if sanitized in ("auto", "default", "custom"):
+            raise JsonParseError(f"mode='create' 时 profile.id={clean_id!r} 为保留词且缺少有效 name，拒绝凭空生成卡带")
+    return mode, clean_id or clean_name
 
 
 def detect_or_create_profile(
@@ -246,43 +280,77 @@ def detect_or_create_profile(
     headers = build_auth_headers(runtime.api_key)
     base_url = runtime.base_url.rstrip("/")
 
+    last_err_reason = "未配置可用的自动识别模型"
     for model in candidate_models:
-        try:
-            with httpx.Client(trust_env=False, timeout=35.0) as client:
-                r = client.post(
-                    f"{base_url}/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": sys_prompt},
-                            {"role": "user", "content": user_content},
-                        ],
-                        "temperature": 0.1,
+        base_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        # Controlled retry: at most 1 extra attempt ONLY when HTTP 200 fails JSON/schema validation
+        for attempt in range(2):
+            if attempt == 0:
+                messages = base_messages
+            else:
+                messages = [
+                    *base_messages,
+                    {
+                        "role": "user",
+                        "content": (
+                            f"你刚才的返回未能通过格式校验（原因：{last_err_reason}）。"
+                            "请严格只输出一个纯 JSON 对象，必须包含有效 `mode`（'existing' 或 'create'）及对应必填字段，不要附加解释文字。"
+                        ),
                     },
-                )
-            if r.status_code != 200:
-                continue
-            content = r.json()["choices"][0]["message"]["content"]
-            parsed = _extract_json(content)
-            mode = str(parsed.get("mode", "")).strip().lower()
-            reason = str(parsed.get("reason", "")).strip()
+                ]
+            try:
+                with httpx.Client(trust_env=False, timeout=35.0) as client:
+                    r = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": model,
+                            "messages": messages,
+                            "temperature": 0.1,
+                        },
+                    )
+            except Exception as exc:
+                last_err_reason = f"请求异常：{redact_secret(str(exc), runtime.api_key)}"
+                break  # Never retry network/transport errors
 
+            if r.status_code in (401, 403):
+                last_err_reason = f"模型服务鉴权失败（HTTP {r.status_code}），请前往「模型连接设置」检查 API Key"
+                break  # Never retry auth failures
+            if r.status_code != 200:
+                safe_body = redact_secret(r.text[:200], runtime.api_key)
+                last_err_reason = f"模型接口返回 HTTP {r.status_code}" + (f"：{safe_body}" if safe_body else "")
+                break  # Never retry non-200 responses
+
+            try:
+                body = r.json()
+                content = body["choices"][0]["message"]["content"]
+            except Exception as exc:
+                last_err_reason = f"响应结构异常：{redact_secret(str(exc), runtime.api_key)}"
+                continue
+
+            try:
+                parsed = _extract_json(content)
+                mode, _key = _validate_profile_decision(parsed, existing_ids)
+            except JsonParseError as parse_exc:
+                last_err_reason = str(parse_exc)
+                continue  # Allow at most 1 controlled retry on HTTP 200 parse/schema failure
+
+            reason = str(parsed.get("reason", "")).strip()
             if mode == "existing":
                 pid = str(parsed.get("profile_id", "")).strip().lower()
-                if pid in existing_ids:
-                    return load_profile(pid), False, reason or f"自动匹配已有卡带：{pid}"
+                return load_profile(pid), False, reason or f"自动匹配已有卡带：{pid}"
 
-            if mode == "create" and isinstance(parsed.get("profile"), dict):
-                new_prof = _normalize_new_profile(parsed["profile"], len(existing))
-                # If sanitized id happens to already exist, reuse existing instead of overwriting
-                if new_prof["id"] in existing_ids:
-                    return load_profile(new_prof["id"]), False, reason or f"自动匹配已有卡带：{new_prof['id']}"
-                save_profile(new_prof)
-                return new_prof, True, reason or f"已自动创建新领域卡带：{new_prof['name']}"
-        except Exception:
-            continue
+            new_prof = _normalize_new_profile(parsed["profile"], len(existing))
+            # If sanitized id happens to already exist, reuse existing instead of overwriting
+            if new_prof["id"] in existing_ids:
+                return load_profile(new_prof["id"]), False, reason or f"自动匹配已有卡带：{new_prof['id']}"
+            save_profile(new_prof)
+            return new_prof, True, reason or f"已自动创建新领域卡带：{new_prof['name']}"
 
-    # Safe fallback if gateway is unreachable
-    fallback = load_profile("ae")
-    return fallback, False, "自动识别暂未联通，已回退默认卡带"
+    safe_reason = redact_secret(last_err_reason, runtime.api_key)
+    raise ProfileAutoDetectError(
+        f"自动识别软件/领域失败（{safe_reason}）。已停止静默回退默认卡带，请检查「模型连接设置」或在导入时手动指定目标软件卡带后重试。"
+    )

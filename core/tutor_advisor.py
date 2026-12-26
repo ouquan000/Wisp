@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
-import re
 from typing import Any
 
 import httpx
 
-from core.model_settings import build_auth_headers, get_runtime_settings
+from core.json_parse import JsonParseError, extract_json_object
+from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
 from core.models import GuideStep
 from core.step_checker import StepCheckResult
 
@@ -43,6 +43,7 @@ class TutorFeedback:
     source: str  # "ai" | "local_fallback"
     used_model: str
     check_result: StepCheckResult
+    fallback_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -51,19 +52,22 @@ class TutorFeedback:
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    if fence:
-        text = fence.group(1).strip()
-    else:
-        s = text.find("{")
-        e = text.rfind("}")
-        if s != -1 and e != -1 and e > s:
-            text = text[s : e + 1]
-    obj = json.loads(text)
-    if not isinstance(obj, dict):
-        raise ValueError("AI response is not a JSON object")
-    return obj
+    return extract_json_object(raw)
+
+
+def _validate_tutor_fields(parsed: dict[str, Any]) -> tuple[str, str, str]:
+    """Require all three fields (summary, impact, suggestion) to be non-empty strings."""
+    fields: dict[str, str] = {}
+    missing: list[str] = []
+    for key in ("summary", "impact", "suggestion"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            fields[key] = val.strip()
+        else:
+            missing.append(key)
+    if missing:
+        raise JsonParseError(f"助教响应缺少必需非空字段：{', '.join(missing)}")
+    return fields["summary"], fields["impact"], fields["suggestion"]
 
 
 def _build_local_fallback(step: GuideStep, check_result: StepCheckResult) -> TutorFeedback:
@@ -128,7 +132,11 @@ def explain_check_result(
     """Explain a StepCheckResult using user-configured AI on demand, degrading cleanly offline."""
     fallback = _build_local_fallback(step, check_result)
 
-    if not use_ai or check_result.status == "inconclusive":
+    if not use_ai:
+        fallback.fallback_reason = "已关闭 AI 助教解释"
+        return fallback
+    if check_result.status == "inconclusive":
+        fallback.fallback_reason = "当前检查结果为证据不足，跳过 AI 调用"
         return fallback
 
     runtime = get_runtime_settings()
@@ -136,48 +144,83 @@ def explain_check_result(
     base_url = runtime.base_url.rstrip("/")
     api_key = runtime.api_key
     if not target_model or not base_url:
+        fallback.fallback_reason = "未配置有效的模型地址或助教模型"
         return fallback
 
     # Strictly send ONLY the sanitized minimal_diff_payload
     minimal_json = json.dumps(check_result.minimal_diff_payload, ensure_ascii=False)
-    payload = {
-        "model": target_model,
-        "messages": [
-            {"role": "system", "content": _TUTOR_SYSTEM_PROMPT},
-            {"role": "user", "content": f"请根据以下脱敏差异报告给出助教反馈（只返回 JSON）：\n{minimal_json}"},
-        ],
-        "temperature": 0.2,
-    }
+    base_messages = [
+        {"role": "system", "content": _TUTOR_SYSTEM_PROMPT},
+        {"role": "user", "content": f"请根据以下脱敏差异报告给出助教反馈（只返回 JSON）：\n{minimal_json}"},
+    ]
 
-    try:
-        timeout = httpx.Timeout(timeout_sec, connect=min(5.0, float(timeout_sec)))
-        with httpx.Client(trust_env=False, timeout=timeout) as client:
-            resp = client.post(
-                f"{base_url}/chat/completions",
-                headers=build_auth_headers(api_key),
-                json=payload,
-            )
+    last_reason = ""
+    timeout = httpx.Timeout(timeout_sec, connect=min(5.0, float(timeout_sec)))
+
+    # Controlled retry: at most 1 extra attempt ONLY on HTTP 200 parse/schema failure
+    for attempt in range(2):
+        if attempt == 0:
+            messages = base_messages
+        else:
+            messages = [
+                *base_messages,
+                {
+                    "role": "user",
+                    "content": (
+                        f"你刚才的返回未能通过格式校验（原因：{last_reason}）。"
+                        "请严格只输出一个纯 JSON 对象，必须同时包含非空的 `summary`、`impact`、`suggestion` 三个字段。"
+                    ),
+                },
+            ]
+
+        payload = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": 0.2,
+        }
+        try:
+            with httpx.Client(trust_env=False, timeout=timeout) as client:
+                resp = client.post(
+                    f"{base_url}/chat/completions",
+                    headers=build_auth_headers(api_key),
+                    json=payload,
+                )
+        except Exception as exc:
+            fallback.fallback_reason = f"助教接口请求失败：{redact_secret(str(exc), api_key)}"
+            return fallback
+
+        if resp.status_code in (401, 403):
+            fallback.fallback_reason = f"助教接口鉴权失败（HTTP {resp.status_code}）"
+            return fallback
         if resp.status_code != 200:
+            fallback.fallback_reason = f"助教接口返回 HTTP {resp.status_code}"
             return fallback
-        body = resp.json()
-        content = body["choices"][0]["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            return fallback
-        parsed = _extract_json(content)
-        summary = str(parsed.get("summary") or "").strip()
-        impact = str(parsed.get("impact") or "").strip()
-        suggestion = str(parsed.get("suggestion") or "").strip()
-        if not (summary or impact or suggestion):
-            return fallback
+
+        try:
+            body = resp.json()
+            content = body["choices"][0]["message"]["content"]
+        except Exception as exc:
+            last_reason = f"响应信封异常：{redact_secret(str(exc), api_key)}"
+            continue
+
+        try:
+            parsed = _extract_json(content if isinstance(content, str) else "")
+            summary, impact, suggestion = _validate_tutor_fields(parsed)
+        except JsonParseError as parse_exc:
+            last_reason = str(parse_exc)
+            continue
+
         return TutorFeedback(
             status=check_result.status,
             headline=check_result.headline,
-            summary=summary or fallback.summary,
-            impact=impact or fallback.impact,
-            suggestion=suggestion or fallback.suggestion,
+            summary=summary,
+            impact=impact,
+            suggestion=suggestion,
             source="ai",
             used_model=target_model,
             check_result=check_result,
+            fallback_reason="",
         )
-    except Exception:
-        return fallback
+
+    fallback.fallback_reason = f"AI 响应格式校验失败（重试后仍失败）：{redact_secret(last_reason, api_key)}"
+    return fallback

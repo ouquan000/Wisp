@@ -549,7 +549,9 @@ class TestStepCheckerScenarios(unittest.TestCase):
             self.assertEqual(fb_inc.status, "inconclusive")
 
         # 3. Unreachable gateway degrades gracefully to local_fallback
-        with patch.object(config, "MAGPIE_BASE_URL", "http://127.0.0.1:1/v1"):
+        with tempfile.TemporaryDirectory() as tmp_w, patch.object(config, "WORK_DIR", Path(tmp_w)), patch.object(
+            config, "MAGPIE_BASE_URL", "http://127.0.0.1:1/v1"
+        ):
             fb_down = explain_check_result(step, check_res, use_ai=True, timeout_sec=0.5)
             self.assertIsInstance(fb_down, TutorFeedback)
             self.assertEqual(fb_down.source, "local_fallback")
@@ -577,7 +579,9 @@ class TestStepCheckerScenarios(unittest.TestCase):
         }
         fake_client = MagicMock()
         fake_client.__enter__.return_value.post.return_value = fake_resp
-        with patch("core.tutor_advisor.httpx.Client", return_value=fake_client):
+        with tempfile.TemporaryDirectory() as tmp_w, patch.object(config, "WORK_DIR", Path(tmp_w)), patch(
+            "core.tutor_advisor.httpx.Client", return_value=fake_client
+        ):
             fb_ai = explain_check_result(step, check_res, use_ai=True, timeout_sec=5.0)
             self.assertEqual(fb_ai.source, "ai")
             self.assertEqual(fb_ai.used_model, config.DEFAULT_MODEL)

@@ -503,23 +503,24 @@ class TestModelSettingsAndWiring(unittest.TestCase):
             self.assertEqual(fb_200.used_model, "wb-panel/cn:custom-advisor")
             self.assertEqual(server.received_requests[0]["authorization"], f"Bearer {api_key}")
 
-            # --- 5f. profile_auto obeys strict_channel_lock and uses auto_profile_model ---
+            # --- 5f. profile_auto obeys strict_channel_lock, uses auto_profile_model, and never silently falls back to ae ---
             server.mode = "chat_500"
             server.received_requests.clear()
             with patch.object(profile_auto, "_sample_preview_b64", return_value=[]):
-                prof, created, _reason = profile_auto.detect_or_create_profile(
-                    title="AE 粒子教程",
-                    description="",
-                    tags=[],
-                    video_path=img_path,
-                    duration_sec=30.0,
-                    ffmpeg_exe="ffmpeg",
-                )
+                with self.assertRaises(profile_auto.ProfileAutoDetectError) as ctx_auto:
+                    profile_auto.detect_or_create_profile(
+                        title="AE 粒子教程",
+                        description="",
+                        tags=[],
+                        video_path=img_path,
+                        duration_sec=30.0,
+                        ffmpeg_exe="ffmpeg",
+                    )
             self.assertEqual(len(server.received_requests), 1)
             self.assertEqual(server.received_requests[0]["body"]["model"], "wb-panel/cn:custom-auto")
             self.assertEqual(server.received_requests[0]["authorization"], f"Bearer {api_key}")
-            self.assertFalse(created)
-            self.assertEqual(prof["id"], "ae")
+            self.assertNotIn(api_key, str(ctx_auto.exception))
+            self.assertNotIn("wb2api-crashleak7777", str(ctx_auto.exception))
         finally:
             server.close()
 

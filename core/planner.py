@@ -14,6 +14,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 import json
+import math
 import re
 import shutil
 import threading
@@ -35,6 +36,7 @@ from config import (
 from core.frame_ocr import get_ocr_regions
 from core.guide_store import save_guide
 from core.ingest import ExtractedFrame, IngestResult, ProgressCallback
+from core.json_parse import JsonParseError, extract_json_object
 from core.model_settings import build_auth_headers, get_runtime_settings, redact_secret
 from core.models import Guide, GuideStep, format_timestamp
 from core.profiles import load_profile
@@ -245,16 +247,66 @@ JSON 结构模板：
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    text = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    if fence_match:
-        text = fence_match.group(1).strip()
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            text = text[start : end + 1]
-    return json.loads(text)
+    return extract_json_object(raw_text)
+
+
+def _validate_planner_payload(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Validate planner JSON strictly so missing keys or bad types never become empty placeholder steps."""
+    if not isinstance(parsed, dict):
+        raise JsonParseError("备课返回顶层不是 JSON 对象")
+    raw_steps = parsed.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise JsonParseError("备课返回缺少非空 steps 数组")
+
+    valid_steps: list[dict[str, Any]] = []
+    invalid_reasons: list[str] = []
+    for i, item in enumerate(raw_steps, start=1):
+        if not isinstance(item, dict):
+            invalid_reasons.append(f"第 {i} 项不是对象")
+            continue
+        title = item.get("title").strip() if isinstance(item.get("title"), str) else ""
+        instruction = item.get("instruction").strip() if isinstance(item.get("instruction"), str) else ""
+        missing: list[str] = []
+        if not title:
+            missing.append("title")
+        if not instruction:
+            missing.append("instruction")
+        if missing:
+            invalid_reasons.append(f"第 {i} 步缺少必需字段 {'/'.join(missing)}")
+            continue
+        if "timestamp_sec" in item and item["timestamp_sec"] not in (None, ""):
+            if isinstance(item["timestamp_sec"], bool):
+                invalid_reasons.append(f"第 {i} 步 timestamp_sec 非数字")
+                continue
+            try:
+                ts_val = float(item["timestamp_sec"])
+            except Exception:
+                invalid_reasons.append(f"第 {i} 步 timestamp_sec 非数字")
+                continue
+            if not math.isfinite(ts_val):
+                invalid_reasons.append(f"第 {i} 步 timestamp_sec 非有限数字")
+                continue
+        if "index" in item and item["index"] not in (None, ""):
+            if isinstance(item["index"], bool):
+                invalid_reasons.append(f"第 {i} 步 index 非整数")
+                continue
+            try:
+                int(item["index"])
+            except Exception:
+                invalid_reasons.append(f"第 {i} 步 index 非整数")
+                continue
+        if "params" in item and item["params"] is not None and not isinstance(item["params"], list):
+            invalid_reasons.append(f"第 {i} 步 params 必须为数组")
+            continue
+        valid_steps.append(item)
+
+    if invalid_reasons:
+        detail = "；".join(invalid_reasons[:3])
+        raise JsonParseError(f"备课返回存在缺字段或非法类型步骤（{detail}）")
+
+    cleaned_payload = dict(parsed)
+    cleaned_payload["steps"] = valid_steps
+    return cleaned_payload
 
 
 def _nearest_frame(frames: list[ExtractedFrame], ts_sec: float) -> ExtractedFrame | None:
@@ -275,38 +327,72 @@ def _call_vision_model(
     eff_base_url = (base_url if base_url is not None else runtime.base_url).rstrip("/")
     eff_api_key = api_key if api_key is not None else runtime.api_key
 
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.1,
-    }
+    base_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
     timeout = httpx.Timeout(PLANNER_HTTP_TIMEOUT, connect=10.0)
-    # trust_env=False avoids system HTTP_PROXY hijacking local 127.0.0.1 gateway
-    try:
-        with httpx.Client(trust_env=False, timeout=timeout) as client:
-            resp = client.post(
-                f"{eff_base_url}/chat/completions",
-                headers=build_auth_headers(eff_api_key),
-                json=payload,
-            )
-    except Exception as exc:
-        raise RuntimeError(f"模型接口请求失败：{redact_secret(str(exc), eff_api_key)}") from exc
+    last_parse_err = ""
 
-    if resp.status_code in (401, 403):
-        raise RuntimeError(
-            f"模型服务鉴权失败（HTTP {resp.status_code}）：当前地址需要有效授权，请前往「模型连接设置」填写 API Key。"
-        )
-    if resp.status_code != 200:
-        safe_body = redact_secret(resp.text[:300], eff_api_key)
-        raise RuntimeError(f"模型接口返回 HTTP {resp.status_code}：{safe_body}")
-    data = resp.json()
-    content = data["choices"][0]["message"]["content"]
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("模型返回内容为空。")
-    return _extract_json_object(content)
+    # Controlled retry: at most 1 retry ONLY when HTTP 200 fails JSON/schema validation
+    for attempt in range(2):
+        if attempt == 0:
+            messages = base_messages
+        else:
+            messages = [
+                *base_messages,
+                {
+                    "role": "user",
+                    "content": (
+                        f"你刚才的返回未能通过结构校验（原因：{last_parse_err}）。"
+                        "请严格只输出一个纯 JSON 对象，顶层必须包含非空 `steps` 数组，且每一步都必须包含非空 `title` 与 `instruction`，不要凭空省略或加解释文字。"
+                    ),
+                },
+            ]
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.1,
+        }
+        # trust_env=False avoids system HTTP_PROXY hijacking local 127.0.0.1 gateway
+        try:
+            with httpx.Client(trust_env=False, timeout=timeout) as client:
+                resp = client.post(
+                    f"{eff_base_url}/chat/completions",
+                    headers=build_auth_headers(eff_api_key),
+                    json=payload,
+                )
+        except Exception as exc:
+            raise RuntimeError(f"模型接口请求失败：{redact_secret(str(exc), eff_api_key)}") from exc
+
+        if resp.status_code in (401, 403):
+            raise RuntimeError(
+                f"模型服务鉴权失败（HTTP {resp.status_code}）：当前地址需要有效授权，请前往「模型连接设置」填写 API Key。"
+            )
+        if resp.status_code != 200:
+            safe_body = redact_secret(resp.text[:300], eff_api_key)
+            raise RuntimeError(f"模型接口返回 HTTP {resp.status_code}：{safe_body}")
+
+        try:
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"]
+        except Exception as exc:
+            last_parse_err = f"响应信封解析失败：{redact_secret(str(exc), eff_api_key)}"
+            if attempt == 0:
+                continue
+            raise RuntimeError(f"备课模型返回格式无效（重试后仍失败）：{last_parse_err}") from exc
+
+        try:
+            parsed = _extract_json_object(content if isinstance(content, str) else "")
+            return _validate_planner_payload(parsed)
+        except JsonParseError as parse_exc:
+            last_parse_err = str(parse_exc)
+            if attempt == 0:
+                continue
+            raise RuntimeError(f"备课模型返回格式无效（重试后仍失败）：{last_parse_err}") from parse_exc
+
+    raise RuntimeError(f"备课模型返回格式无效：{last_parse_err}")
 
 
 def _build_user_content_for_frames(
