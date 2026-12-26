@@ -4,11 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Wisp · 教程备课工作台</title>
+  <link rel="stylesheet" href="/tokens.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- 左侧：品牌 + 卡带 + 书架 -->
+    <!-- 左侧：品牌 + 书架筛选 + Houdini 练习场 + 书架列表 -->
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
@@ -20,8 +21,8 @@
         </div>
       </div>
 
-      <section class="sidebar-block" aria-label="目标软件卡带">
-        <div class="block-label">软件卡带</div>
+      <section class="sidebar-block" aria-label="书架筛选">
+        <div class="block-label">书架筛选</div>
         <div id="profile-pills" class="profile-pills"></div>
       </section>
 
@@ -71,7 +72,7 @@
       </footer>
     </aside>
 
-    <!-- 右侧：导入栏 + 图文笔记审稿区 -->
+    <!-- 右侧：导入栏 + 阅读优先图文笔记工作区 -->
     <main class="workspace">
       <header class="import-dock">
         <div class="import-row">
@@ -83,7 +84,7 @@
             <input
               id="source-input"
               type="text"
-              placeholder="粘贴 B 站 / YouTube 链接、BV 号，或拖入/选择本地教程视频..."
+              placeholder="粘贴 B 站 / YouTube 链接、BV 号，或选择本地教程视频..."
               autocomplete="off"
               spellcheck="false"
             />
@@ -92,13 +93,20 @@
             </button>
           </div>
 
-          <label class="cookie-toggle" title="自动读取本机 Edge 登录态以获取更高画质和 B 站 AI 字幕">
+          <div class="import-profile-wrap" title="为本次新导入的教程指定目标软件卡带（不影响左侧书架筛选）">
+            <label for="import-profile-select" class="sr-only">导入软件</label>
+            <select id="import-profile-select" class="import-profile-select">
+              <option value="auto">导入软件：自动识别</option>
+            </select>
+          </div>
+
+          <label class="cookie-toggle" title="读取本机 Edge 登录态以获取更高画质和 B 站 AI 字幕">
             <input id="chk-cookies" type="checkbox" checked />
-            <span>借用 Edge 登录态</span>
+            <span>Edge 登录态</span>
           </label>
 
           <button id="btn-import" class="primary-btn" type="button">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polygon points="6 3 20 12 6 21 6 3"/>
             </svg>
             <span>开始备课</span>
@@ -118,7 +126,7 @@
         </div>
 
         <div id="error-banner" class="error-banner hidden" role="alert">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="10"/>
             <line x1="12" y1="8" x2="12" y2="12"/>
             <line x1="12" y1="16" x2="12.01" y2="16"/>
@@ -132,77 +140,102 @@
         </div>
       </header>
 
-      <!-- 主内容区：空状态 / 笔记审稿视图 -->
+      <!-- 主内容区：空状态 / 阅读优先笔记视图 -->
       <section id="content-scroll" class="content-scroll">
         <div id="empty-state" class="empty-state">
           <div class="empty-orb" aria-hidden="true"></div>
-          <h1>把 B 站 / YouTube 教程拆成能核对的图文笔记</h1>
+          <h1>把 B 站 / YouTube 教程拆成可核对的图文笔记</h1>
           <p class="empty-lead">
-            在上方贴一条 1~5 分钟的 AE / Blender / Houdini 教学链接（支持 B 站、YouTube 或本地视频）。Wisp 会在本机抓字幕、抽高清关键帧，交给视觉模型写出一份每步带原图与时间戳的透明笔记。
+            在上方粘贴教学视频链接或选择本地视频（支持 AE、Blender、Houdini 及通用创意软件）。Wisp 会在本机提取字幕与高清关键帧，结合面板识别生成每步带原图、时间戳与参数表的结构化笔记。
           </p>
           <div class="flow-strip">
             <div class="flow-item">
               <span class="flow-num">1</span>
               <div>
-                <strong>抓视频与字幕</strong>
-                <span>本机 yt-dlp + FFmpeg 自动抽帧</span>
+                <strong>提取视频与字幕</strong>
+                <span>本机 yt-dlp 与 FFmpeg 自动抽帧并抄录参数面板</span>
               </div>
             </div>
             <div class="flow-item">
               <span class="flow-num">2</span>
               <div>
-                <strong>大肥鱼看图拆步</strong>
-                <span>看不清的数值强制标为待核对</span>
+                <strong>视觉模型看图拆步</strong>
+                <span>对照原视频画面拆解步骤，存疑数值明确标为待核对</span>
               </div>
             </div>
             <div class="flow-item">
               <span class="flow-num">3</span>
               <div>
-                <strong>人先审稿再带路</strong>
-                <span>随时微调参数，同步写入 JSON/MD</span>
+                <strong>审稿后悬浮跟练</strong>
+                <span>支持微调步骤与切帧，随时启动悬浮引导层同步跟做</span>
               </div>
             </div>
           </div>
         </div>
 
         <article id="guide-view" class="guide-view hidden">
+          <!-- 精炼页头 -->
           <header class="guide-header">
+            <div id="gv-meta" class="guide-meta"></div>
+
             <div class="guide-title-row">
               <h1 id="gv-title"></h1>
               <div class="guide-actions">
-                <button id="btn-review-guide" class="ghost-btn" type="button" title="用二号视觉模型交叉复检、精准补拍高清帧并查漏补缺">
-                  双模型复检
-                </button>
-                <button id="btn-filter-review" class="ghost-btn" type="button">
-                  只看待核对
-                </button>
-                <button id="btn-open-folder" class="ghost-btn" type="button">
-                  打开文件夹
-                </button>
-                <button id="btn-open-source" class="ghost-btn" type="button">
-                  原视频
-                </button>
-                <button id="btn-start-wisp" class="primary-btn" style="height:34px;padding:0 14px;font-size:13px;" type="button" title="启动透明穿透小光灵悬浮引导层（永不抢焦点、不关软件菜单）">
-                  ✨ 召唤小光灵
-                </button>
-                <button id="btn-delete-guide" class="icon-btn danger" type="button" title="删除这份攻略">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="3 6 5 6 21 6"/>
-                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-                    <path d="M10 11v6"/><path d="M14 11v6"/>
-                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+                <button id="btn-start-wisp" class="primary-btn guide-cta-btn" type="button" title="启动悬浮引导层，不抢焦点、不遮挡软件菜单">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="5 3 19 12 5 21 5 3"/>
                   </svg>
+                  <span>开始悬浮跟练</span>
                 </button>
+                <div class="guide-secondary-actions">
+                  <button id="btn-review-guide" class="ghost-btn" type="button" title="交叉复检标黄步骤、精准补拍高清帧并查漏补缺">
+                    复检
+                  </button>
+                  <button id="btn-filter-review" class="ghost-btn" type="button">
+                    只看待核对
+                  </button>
+                  <button id="btn-open-folder" class="ghost-btn" type="button">
+                    文件夹
+                  </button>
+                  <button id="btn-open-source" class="ghost-btn" type="button">
+                    原视频
+                  </button>
+                  <button id="btn-delete-guide" class="icon-btn danger" type="button" title="删除这份攻略">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="3 6 5 6 21 6"/>
+                      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                      <path d="M10 11v6"/><path d="M14 11v6"/>
+                      <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div id="gv-meta" class="guide-meta"></div>
-            <div id="gv-audit" class="audit-card hidden"></div>
-            <p id="gv-summary" class="guide-summary"></p>
-            <div id="gv-warnings" class="notice-stack"></div>
-            <div id="gv-prereqs" class="prereq-strip hidden"></div>
+            <div id="gv-summary-wrap" class="guide-summary-wrap hidden">
+              <p id="gv-summary" class="guide-summary is-clamped"></p>
+              <button id="btn-toggle-summary" class="text-link-btn hidden" type="button">展开摘要</button>
+            </div>
           </header>
 
+          <!-- 紧凑折叠披露栏（默认收起，首屏立见步骤） -->
+          <section id="gv-disclosure-bar" class="disclosure-bar hidden" aria-label="备课辅助信息">
+            <div class="disclosure-pills">
+              <button id="btn-disc-prereqs" class="disclosure-pill hidden" type="button" aria-expanded="false"></button>
+              <button id="btn-disc-warnings" class="disclosure-pill hidden" type="button" aria-expanded="false"></button>
+              <button id="btn-disc-audit" class="disclosure-pill hidden" type="button" aria-expanded="false"></button>
+            </div>
+            <div id="gv-disclosure-panels" class="disclosure-panels hidden">
+              <div id="gv-prereqs" class="disclosure-panel hidden"></div>
+              <div id="gv-warnings" class="disclosure-panel hidden"></div>
+              <div id="gv-audit" class="disclosure-panel hidden"></div>
+            </div>
+          </section>
+
+          <!-- 章节/阶段快跳条（步数 >= 10 自动出现） -->
+          <nav id="gv-chapter-bar" class="chapter-bar hidden" aria-label="步骤阶段快跳"></nav>
+
+          <!-- 核心步骤卡片流 -->
           <div id="gv-steps" class="steps-list"></div>
         </article>
       </section>

@@ -80,7 +80,13 @@ def enable_dpi_awareness() -> None:
     if sys.platform != "win32":
         return
     try:
-        # PROCESS_PER_MONITOR_DPI_AWARE = 2
+        # Prefer Win10+ Per-Monitor V2 DPI awareness (-4)
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        # Fallback: PROCESS_PER_MONITOR_DPI_AWARE = 2
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
@@ -96,6 +102,82 @@ def get_primary_screen_rect() -> tuple[int, int, int, int]:
     w = int(user32.GetSystemMetrics(0))
     h = int(user32.GetSystemMetrics(1))
     return (0, 0, max(640, w), max(480, h))
+
+
+def get_virtual_screen_rect() -> tuple[int, int, int, int]:
+    """Return full multi-monitor virtual desktop bounding box (supports negative coordinates)."""
+    if sys.platform != "win32":
+        return get_primary_screen_rect()
+    try:
+        user32 = ctypes.windll.user32
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw >= 640 and vh >= 480:
+            return (vx, vy, vx + vw, vy + vh)
+    except Exception:
+        pass
+    return get_primary_screen_rect()
+
+
+def get_window_visible_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return visible window bounds excluding invisible DWM resize shadows where supported."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    rect = wintypes.RECT()
+    try:
+        # DWMWA_EXTENDED_FRAME_BOUNDS = 9
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            ctypes.c_uint(9),
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if hr == 0 and rect.right > rect.left + 20 and rect.bottom > rect.top + 20:
+            return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    try:
+        if ctypes.windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            if rect.right > rect.left + 20 and rect.bottom > rect.top + 20:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def get_wisp_window_rects() -> list[tuple[int, int, int, int]]:
+    """Return screen rects of all visible Wisp-owned windows so captures never self-OCR Wisp UI."""
+    if sys.platform != "win32":
+        return []
+    user32 = ctypes.windll.user32
+    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    rects: list[tuple[int, int, int, int]] = []
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            low = (buf.value or "").lower()
+            if "wisp" in low:
+                r = get_window_visible_rect(int(hwnd))
+                if r is not None:
+                    rects.append(r)
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception:
+        pass
+    return rects
 
 
 def is_target_window_foreground(profile: dict[str, Any] | None) -> bool:
@@ -163,16 +245,16 @@ def find_target_window(profile: dict[str, Any] | None) -> TargetWindow:
             return True
         low = title.lower()
         if any(kw in low for kw in keywords):
-            rect = wintypes.RECT()
-            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                w = rect.right - rect.left
-                h = rect.bottom - rect.top
+            vis_rect = get_window_visible_rect(int(hwnd))
+            if vis_rect is not None:
+                w = vis_rect[2] - vis_rect[0]
+                h = vis_rect[3] - vis_rect[1]
                 if w >= 300 and h >= 200:
                     candidates.append(
                         TargetWindow(
                             hwnd=int(hwnd),
                             title=title,
-                            rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+                            rect=vis_rect,
                             matched_app=True,
                         )
                     )
@@ -187,9 +269,12 @@ def find_target_window(profile: dict[str, Any] | None) -> TargetWindow:
     return TargetWindow(hwnd=0, title="当前屏幕", rect=screen_rect, matched_app=False)
 
 
-def _grab_region_bgr(rect: tuple[int, int, int, int]) -> tuple[np.ndarray, tuple[int, int]]:
-    """Capture a screen rectangle via mss and return (BGR ndarray, (origin_x, origin_y))."""
-    sx1, sy1, sx2, sy2 = get_primary_screen_rect()
+def _grab_region_bgr(
+    rect: tuple[int, int, int, int],
+    exclude_rects: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[np.ndarray, tuple[int, int]]:
+    """Capture a screen rectangle via mss (multi-monitor safe) and mask out any Wisp self-windows."""
+    sx1, sy1, sx2, sy2 = get_virtual_screen_rect()
     x1 = max(sx1, min(sx2 - 10, int(rect[0])))
     y1 = max(sy1, min(sy2 - 10, int(rect[1])))
     x2 = max(x1 + 10, min(sx2, int(rect[2])))
@@ -200,6 +285,18 @@ def _grab_region_bgr(rect: tuple[int, int, int, int]) -> tuple[np.ndarray, tuple
         shot = sct.grab(mon)
         bgra = np.array(shot, dtype=np.uint8)
     bgr = bgra[:, :, :3].copy()
+
+    # Mask out Wisp's own UI rectangles so RapidOCR/matching NEVER falsely hits Wisp's own text
+    mask_rects = exclude_rects if exclude_rects is not None else get_wisp_window_rects()
+    if mask_rects:
+        bh, bw = bgr.shape[:2]
+        for ex1, ey1, ex2, ey2 in mask_rects:
+            ix1 = max(0, int(ex1) - x1)
+            iy1 = max(0, int(ey1) - y1)
+            ix2 = min(bw, int(ex2) - x1)
+            iy2 = min(bh, int(ey2) - y1)
+            if ix2 > ix1 and iy2 > iy1:
+                bgr[iy1:iy2, ix1:ix2] = (20, 22, 26)
     return bgr, (x1, y1)
 
 
@@ -318,11 +415,28 @@ def _choose_local_roi(
     wh = max(1, wy2 - wy1)
     hint = (panel_hint or "").lower()
 
+    panel_rois = (profile or {}).get("panel_rois") or {}
+    if isinstance(panel_rois, dict) and hint:
+        for rk, rv in panel_rois.items():
+            if rk.lower() == hint or rk.lower() in hint:
+                if isinstance(rv, (list, tuple)) and len(rv) == 4:
+                    box = [float(rv[0]), float(rv[1]), float(rv[2]), float(rv[3])]
+                    return (
+                        int(wx1 + box[0] * ww),
+                        int(wy1 + box[1] * wh),
+                        int(wx1 + box[2] * ww),
+                        int(wy1 + box[3] * wh),
+                    )
+
     if any(k in hint for k in ("时间轴", "timeline", "图层")):
         box = [0.0, 0.55, 0.65, 1.0]
     elif any(k in hint for k in ("菜单", "menu", "顶部")):
         # Strictly left half of the top menu bar to avoid tabs below or workspace tabs on the right
         box = [0.0, 0.0, 0.45, 0.06]
+    elif any(k in hint for k in ("scene_view", "scene view", "视口")):
+        box = [0.0, 0.10, 0.68, 0.90]
+    elif any(k in hint for k in ("network", "节点")):
+        box = [0.50, 0.45, 1.0, 0.96]
     elif any(k in hint for k in ("项目", "project", "大纲", "outliner")):
         box = [0.0, 0.04, 0.42, 0.76]
     else:
@@ -373,8 +487,15 @@ def _run_ocr_search(
     else:
         work = bgr
 
+    import core.frame_ocr as _frame_ocr
+
     engine = get_ocr_engine()
-    res, _ = engine(work)
+    ocr_lock = getattr(_frame_ocr, "_OCR_LOCK", None)
+    if ocr_lock is not None:
+        with ocr_lock:
+            res, _ = engine(work)
+    else:
+        res, _ = engine(work)
     if not res:
         return None
 

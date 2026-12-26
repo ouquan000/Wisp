@@ -21,7 +21,7 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from .hou_readonly_bridge import DEFAULT_MAX_NODES, get_bridge_port
+from .hou_readonly_bridge import DEFAULT_MAX_NODES, DEFAULT_MAX_PANES, get_bridge_port
 from .mcp_server import MCP_PROTOCOL_VERSION
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -396,3 +396,10 @@ class HoudiniMcpClient:
         if node_type:
             args["node_type"] = str(node_type)
         return self.call_tool("houdini_get_parm_folder_state", args)
+
+    def get_ui_anchors(
+        self,
+        max_panes: int = DEFAULT_MAX_PANES,
+    ) -> dict[str, Any]:
+        """Fetch Houdini UI pane/toolbar physical anchor rects via MCP `houdini_get_ui_anchors`."""
+        return self.call_tool("houdini_get_ui_anchors", {"max_panes": int(max_panes)})

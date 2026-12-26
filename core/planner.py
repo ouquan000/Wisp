@@ -52,6 +52,89 @@ from core.profiles import load_profile
 
 _SUB_LINE_TS_RE = re.compile(r"^\[(?:(\d{1,2}):)?(\d{2}):(\d{2})\]")
 _INVALID_OCR_TARGET_RE = re.compile(r"[/\\、，,]|参数$|素材$")
+_SUMMARY_LEAD_PREFIX_RE = re.compile(
+    r"^(?:本段|这一段|该段|第\s*\d+\s*(?:/\s*\d+\s*)?段)"
+    r"(?:\s*[（(]\s*(?:第\s*)?\d+\s*/\s*\d+\s*段?\s*[）)])?\s*[：:，,、]?\s*"
+)
+_SUMMARY_INLINE_CHUNK_RE = re.compile(
+    r"(?:本段|第)\s*[（(]\s*(?:第\s*)?\d+\s*/\s*\d+\s*段?\s*[）)]"
+    r"|第\s*\d+\s*/\s*\d+\s*段"
+)
+_SUMMARY_DUP_PUNCT_RE = re.compile(r"[。；;]{2,}")
+_SUMMARY_NORM_STRIP_RE = re.compile(r"[\s，,。；;：:、！？!?（）()\[\]「」『』“”\"'·—\-]+")
+
+
+def _clean_summary_segment(raw: str) -> str:
+    """Strip chunking prefixes and redundant punctuation from a single segment summary."""
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not text:
+        return ""
+    text = _SUMMARY_LEAD_PREFIX_RE.sub("", text).strip()
+    text = _SUMMARY_INLINE_CHUNK_RE.sub("", text)
+    text = re.sub(r"([。！？!?])\s*(?:本段|这一段|该段)\s*[：:，,、]?\s*", r"\1", text)
+    text = re.sub(r"[。]\s*[；;]+|[；;]+\s*[。]", "。", text)
+    text = _SUMMARY_DUP_PUNCT_RE.sub(lambda m: "。" if "。" in m.group(0) else "；", text)
+    text = re.sub(r"^[\s，,；;：:。、]+|[\s，,；;：:。、]+$", "", text)
+    return text.strip()
+
+
+def _compose_final_summary(summaries: list[str]) -> str:
+    """Deduplicate multi-chunk summaries and stitch head/mid/tail cleanly without double punctuation."""
+    unique: list[str] = []
+    norm_seen: list[str] = []
+
+    for raw in summaries:
+        cleaned = _clean_summary_segment(raw)
+        if not cleaned:
+            continue
+        norm = _SUMMARY_NORM_STRIP_RE.sub("", cleaned).lower()
+        if not norm:
+            continue
+
+        is_dup = False
+        for idx, prev_norm in enumerate(norm_seen):
+            if norm == prev_norm:
+                is_dup = True
+                break
+            if len(norm) >= 12 and len(prev_norm) >= 12:
+                if norm in prev_norm:
+                    is_dup = True
+                    break
+                if prev_norm in norm:
+                    unique[idx] = cleaned
+                    norm_seen[idx] = norm
+                    is_dup = True
+                    break
+            if SequenceMatcher(None, norm, prev_norm).ratio() >= 0.72:
+                if len(cleaned) > len(unique[idx]):
+                    unique[idx] = cleaned
+                    norm_seen[idx] = norm
+                is_dup = True
+                break
+        if not is_dup:
+            unique.append(cleaned)
+            norm_seen.append(norm)
+
+    if not unique:
+        return ""
+    if len(unique) == 1:
+        single = unique[0]
+        return single if single[-1] in "。！？.!?" else f"{single}。"
+
+    if len(unique) <= 3:
+        picked = unique
+    else:
+        mid_idx = len(unique) // 2
+        picked = [unique[0], unique[mid_idx], unique[-1]]
+
+    sep = "。" if any("。" in seg for seg in picked) else "；"
+    joined = sep.join(picked)
+    joined = re.sub(r"[。]\s*[；;]+|[；;]+\s*[。]", "。", joined)
+    joined = _SUMMARY_DUP_PUNCT_RE.sub(lambda m: "。" if "。" in m.group(0) else "；", joined)
+    joined = joined.rstrip("；;，,：:")
+    if joined and joined[-1] not in "。！？.!?":
+        joined += "。"
+    return joined
 
 
 def _load_badge_font(size: int = 16) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -1168,7 +1251,7 @@ def plan_guide(
         if w_dep not in combined_warnings:
             combined_warnings.append(w_dep)
 
-    final_summary = summaries[0] if len(summaries) == 1 else "；".join(summaries[:2])
+    final_summary = _compose_final_summary(summaries)
 
     guide = Guide(
         id=ingest.guide_id,

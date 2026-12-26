@@ -85,9 +85,10 @@ def _reset_managed_state() -> None:
 
 
 def _build_shell_snippet(port: int) -> str:
+    snippet = HOUDINI_SHELL_SNIPPET.replace("<PATH_TO_WISP>", str(REPO_ROOT))
     if port == DEFAULT_BRIDGE_PORT:
-        return HOUDINI_SHELL_SNIPPET
-    return HOUDINI_SHELL_SNIPPET.replace(
+        return snippet
+    return snippet.replace(
         "start_readonly_bridge()",
         f"start_readonly_bridge(port={port})",
     )

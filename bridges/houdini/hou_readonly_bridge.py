@@ -6,6 +6,7 @@ Security boundaries:
     GET  /health
     POST /snapshot
     POST /parm_folder_state
+    POST /ui_anchors
 - Zero write/eval/code-execution capability.
 - Strict redaction of local disk paths, secrets, and long text (>120 chars).
 - GUI thread-safe dispatch via hdefereval.executeInMainThreadWithResult with
@@ -19,6 +20,7 @@ import math
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +30,8 @@ DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 18765
 DEFAULT_MAX_NODES = 80
 MAX_NODES_LIMIT = 200
+DEFAULT_MAX_PANES = 32
+MAX_PANES_LIMIT = 128
 MAX_PARMS_PER_NODE = 30
 MAX_REQUEST_BODY_BYTES = 65536
 MAX_TEXT_LENGTH = 120
@@ -35,6 +39,33 @@ MAX_TEXT_LENGTH = 120
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _SNAPSHOT_ALLOWED_KEYS = frozenset({"focus_node_types", "focus_parms", "max_nodes"})
 _PARM_STATE_ALLOWED_KEYS = frozenset({"parm_name", "node_path", "node_type"})
+_UI_ANCHORS_ALLOWED_KEYS = frozenset({"max_panes"})
+_PURE_OBJ_NODE_TYPES = frozenset(
+    {
+        "geo",
+        "geometry",
+        "cam",
+        "camera",
+        "hlight",
+        "light",
+        "envlight",
+        "indirectlight",
+        "ambient",
+        "instance",
+        "bone",
+        "rivet",
+        "switcher",
+        "dopnet",
+        "ropnet",
+        "chopnet",
+        "matnet",
+        "shopnet",
+        "cop2net",
+        "topnet",
+        "lopnet",
+    }
+)
+_OBJ_COMPATIBLE_TYPES = _PURE_OBJ_NODE_TYPES | frozenset({"null", "subnet", "fetch"})
 
 # Regexes for redacting local disk paths while keeping Houdini node paths (/obj/...) intact.
 _WIN_PATH_RE = re.compile(
@@ -218,16 +249,25 @@ def _run_in_hou_thread(fn: Callable[[], Any]) -> Any:
             return fn()
 
     # In GUI mode, prefer hdefereval.executeInMainThreadWithResult, fallback to QTimer queue.
+    # Import hdefereval separately so exceptions raised inside `fn()` are NEVER swallowed
+    # or misreported as dispatcher unavailability.
+    hdefereval_mod: Any = None
     try:
         import hdefereval  # type: ignore
 
-        return hdefereval.executeInMainThreadWithResult(fn)
-    except Exception:
-        if _qt_dispatcher is not None and _qt_dispatcher._active:
-            return _qt_dispatcher.call(fn)
-        raise RuntimeError(
-            "Houdini UI is active, but neither hdefereval nor PySide6 QTimer dispatcher is available."
-        )
+        if hasattr(hdefereval, "executeInMainThreadWithResult"):
+            hdefereval_mod = hdefereval
+    except ImportError:
+        hdefereval_mod = None
+
+    if hdefereval_mod is not None:
+        return hdefereval_mod.executeInMainThreadWithResult(fn)
+
+    if _qt_dispatcher is not None and _qt_dispatcher._active:
+        return _qt_dispatcher.call(fn)
+    raise RuntimeError(
+        "Houdini UI is active, but neither hdefereval nor PySide6 QTimer dispatcher is available."
+    )
 
 
 def _folder_type_name(folder_type_obj: Any) -> str:
@@ -324,29 +364,199 @@ def inspect_parm_folders(parm: Any) -> tuple[list[dict[str, Any]], bool, str]:
     return folders_out, all_expanded, first_collapsed
 
 
-def _get_parm_pane_rect(hou: Any) -> list[int] | None:
-    """Return [x1, y1, x2, y2] for the active Parameter pane in GUI mode, else None."""
+def _extract_rect_xywh(geom: Any) -> tuple[float, float, float, float] | None:
+    """Extract (x, y, w, h) from a 4-tuple/list or Qt QRect-like object."""
+    if geom is None:
+        return None
+    if isinstance(geom, (tuple, list)) and len(geom) == 4:
+        try:
+            return (float(geom[0]), float(geom[1]), float(geom[2]), float(geom[3]))
+        except (TypeError, ValueError):
+            return None
+    if hasattr(geom, "x") and hasattr(geom, "y") and hasattr(geom, "width") and hasattr(geom, "height"):
+        try:
+            x = geom.x() if callable(geom.x) else geom.x
+            y = geom.y() if callable(geom.y) else geom.y
+            w = geom.width() if callable(geom.width) else geom.width
+            h = geom.height() if callable(geom.height) else geom.height
+            return (float(x), float(y), float(w), float(h))
+        except Exception:
+            return None
+    return None
+
+
+def _xywh_to_x1y1x2y2(xywh: tuple[float, float, float, float] | None) -> list[int] | None:
+    if xywh is None:
+        return None
+    x, y, w, h = xywh
+    return [int(round(x)), int(round(y)), int(round(x + w)), int(round(y + h))]
+
+
+def _get_win32_window_rect(hwnd: int) -> list[int] | None:
+    """Read physical outer window rect [x1, y1, x2, y2] via Win32 GetWindowRect."""
+    if sys.platform != "win32" or not hwnd:
+        return None
     try:
-        if not hou.isUIAvailable():
-            return None
-        desktop = hou.ui.curDesktop()
-        if desktop is None:
-            return None
-        parm_tabs = [t for t in desktop.paneTabs() if t.type() == hou.paneTabType.Parm]
-        if not parm_tabs:
-            return None
-        # Prefer currently visible/active parm tab
-        target_tab = next((t for t in parm_tabs if hasattr(t, "isCurrentTab") and t.isCurrentTab()), parm_tabs[0])
-        geom = target_tab._qtScreenGeometry()
-        if isinstance(geom, (tuple, list)) and len(geom) == 4:
-            x, y, w, h = geom
-            return [int(x), int(y), int(x + w), int(y + h)]
-        if hasattr(geom, "x") and hasattr(geom, "width"):
-            x, y, w, h = geom.x(), geom.y(), geom.width(), geom.height()
-            return [int(x), int(y), int(x + w), int(y + h)]
+        import ctypes
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        rect = _RECT()
+        ok = ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rect))
+        if ok:
+            return [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)]
     except Exception:
         return None
     return None
+
+
+def _get_win32_client_origin(hwnd: int) -> tuple[int, int] | None:
+    """Read physical client-area top-left (x, y) via Win32 ClientToScreen."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        import ctypes
+
+        class _POINT(ctypes.Structure):
+            _fields_ = [
+                ("x", ctypes.c_long),
+                ("y", ctypes.c_long),
+            ]
+
+        pt = _POINT(0, 0)
+        ok = ctypes.windll.user32.ClientToScreen(ctypes.c_void_p(int(hwnd)), ctypes.byref(pt))
+        if ok:
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        return None
+    return None
+
+
+def _get_ui_geometry_context(hou: Any) -> dict[str, Any]:
+    """Compute DPI scale, main window physical rect, and logical->physical mapper."""
+    dpi_scale = 1.0
+    main_win: Any = None
+    try:
+        qt_mod = getattr(hou, "qt", None)
+        if qt_mod is not None and hasattr(qt_mod, "mainWindow"):
+            main_win = qt_mod.mainWindow()
+    except Exception:
+        main_win = None
+
+    if main_win is not None:
+        try:
+            if hasattr(main_win, "devicePixelRatioF"):
+                dpr = float(main_win.devicePixelRatioF())
+            elif hasattr(main_win, "devicePixelRatio"):
+                dpr = float(main_win.devicePixelRatio())
+            else:
+                dpr = 1.0
+            if not math.isnan(dpr) and not math.isinf(dpr) and dpr > 0.1:
+                dpi_scale = round(dpr, 4)
+        except Exception:
+            dpi_scale = 1.0
+
+    hwnd = 0
+    if main_win is not None and hasattr(main_win, "winId"):
+        try:
+            hwnd = int(main_win.winId())
+        except Exception:
+            hwnd = 0
+
+    win_rect_phys = _get_win32_window_rect(hwnd)
+    client_origin_phys = _get_win32_client_origin(hwnd)
+
+    frame_xywh: tuple[float, float, float, float] | None = None
+    client_xywh: tuple[float, float, float, float] | None = None
+    if main_win is not None:
+        try:
+            if hasattr(main_win, "frameGeometry"):
+                frame_xywh = _extract_rect_xywh(main_win.frameGeometry())
+        except Exception:
+            frame_xywh = None
+        try:
+            if hasattr(main_win, "geometry"):
+                client_xywh = _extract_rect_xywh(main_win.geometry())
+        except Exception:
+            client_xywh = None
+
+    if win_rect_phys is None:
+        ref_xywh = frame_xywh or client_xywh
+        if ref_xywh is not None:
+            rx, ry, rw, rh = ref_xywh
+            win_rect_phys = [
+                int(round(rx * dpi_scale)),
+                int(round(ry * dpi_scale)),
+                int(round((rx + rw) * dpi_scale)),
+                int(round((ry + rh) * dpi_scale)),
+            ]
+
+    def _logical_to_physical(xywh: tuple[float, float, float, float] | None) -> list[int] | None:
+        if xywh is None:
+            return None
+        x, y, w, h = xywh
+        if client_origin_phys is not None and client_xywh is not None:
+            cx, cy = client_xywh[0], client_xywh[1]
+            px1 = int(round(client_origin_phys[0] + (x - cx) * dpi_scale))
+            py1 = int(round(client_origin_phys[1] + (y - cy) * dpi_scale))
+            px2 = int(round(px1 + w * dpi_scale))
+            py2 = int(round(py1 + h * dpi_scale))
+            return [px1, py1, px2, py2]
+        if win_rect_phys is not None and frame_xywh is not None:
+            fx, fy = frame_xywh[0], frame_xywh[1]
+            px1 = int(round(win_rect_phys[0] + (x - fx) * dpi_scale))
+            py1 = int(round(win_rect_phys[1] + (y - fy) * dpi_scale))
+            px2 = int(round(px1 + w * dpi_scale))
+            py2 = int(round(py1 + h * dpi_scale))
+            return [px1, py1, px2, py2]
+        return [
+            int(round(x * dpi_scale)),
+            int(round(y * dpi_scale)),
+            int(round((x + w) * dpi_scale)),
+            int(round((y + h) * dpi_scale)),
+        ]
+
+    return {
+        "dpi_scale": dpi_scale,
+        "main_window_rect_physical": win_rect_phys,
+        "logical_to_physical": _logical_to_physical,
+    }
+
+
+def _get_parm_pane_rects(hou: Any) -> tuple[list[int] | None, list[int] | None, float]:
+    """Return (rect_logical, rect_physical, dpi_scale) for the active Parameter pane."""
+    try:
+        if not hou.isUIAvailable():
+            return None, None, 1.0
+        geom_ctx = _get_ui_geometry_context(hou)
+        dpi_scale = float(geom_ctx["dpi_scale"])
+        desktop = hou.ui.curDesktop()
+        if desktop is None:
+            return None, None, dpi_scale
+        parm_tabs = [t for t in desktop.paneTabs() if t.type() == hou.paneTabType.Parm]
+        if not parm_tabs:
+            return None, None, dpi_scale
+        target_tab = next((t for t in parm_tabs if hasattr(t, "isCurrentTab") and t.isCurrentTab()), parm_tabs[0])
+        xywh = _extract_rect_xywh(target_tab._qtScreenGeometry())
+        if xywh is None:
+            return None, None, dpi_scale
+        rect_logical = _xywh_to_x1y1x2y2(xywh)
+        rect_physical = geom_ctx["logical_to_physical"](xywh)
+        return rect_logical, rect_physical, dpi_scale
+    except Exception:
+        return None, None, 1.0
+
+
+def _get_parm_pane_rect(hou: Any) -> list[int] | None:
+    """Return [x1, y1, x2, y2] (logical) for the active Parameter pane in GUI mode, else None."""
+    rect_logical, _, _ = _get_parm_pane_rects(hou)
+    return rect_logical
 
 
 def _safe_flag(node: Any, method_name: str) -> bool:
@@ -413,6 +623,127 @@ def _safe_parm_label(parm: Any) -> str:
             return ""
 
 
+def _safe_node_type_label(node: Any) -> str:
+    try:
+        desc = node.type().description()
+        if desc:
+            return str(sanitize_value(str(desc)))
+    except Exception:
+        pass
+    return ""
+
+
+def _safe_parm_tuple_name(parm: Any) -> str:
+    try:
+        pt = parm.tuple()
+        if pt is not None:
+            return str(sanitize_value(str(pt.name())))
+    except Exception:
+        pass
+    return ""
+
+
+def _safe_parm_tuple_label(pt: Any) -> str:
+    try:
+        desc = pt.description()
+        if desc:
+            return str(sanitize_value(str(desc)))
+    except Exception:
+        pass
+    try:
+        if len(pt) > 0:
+            return _safe_parm_label(pt[0])
+    except Exception:
+        pass
+    try:
+        return str(sanitize_value(str(pt.name())))
+    except Exception:
+        return ""
+
+
+def _extract_menu_info(parm: Any, hou: Any) -> dict[str, str]:
+    """Extract menu_token and menu_label for Menu/dropdown parameters."""
+    try:
+        tmpl = parm.parmTemplate()
+    except Exception:
+        return {}
+
+    menu_items: tuple[str, ...] = ()
+    menu_labels: tuple[str, ...] = ()
+    is_menu_type = False
+    try:
+        menu_type = getattr(getattr(hou, "parmTemplateType", None), "Menu", None)
+        if menu_type is not None and tmpl.type() == menu_type:
+            is_menu_type = True
+    except Exception:
+        pass
+
+    try:
+        if hasattr(tmpl, "menuItems"):
+            raw_items = tmpl.menuItems()
+            if raw_items:
+                menu_items = tuple(str(x) for x in raw_items)
+    except Exception:
+        menu_items = ()
+
+    try:
+        if hasattr(tmpl, "menuLabels"):
+            raw_labels = tmpl.menuLabels()
+            if raw_labels:
+                menu_labels = tuple(str(x) for x in raw_labels)
+    except Exception:
+        menu_labels = ()
+
+    if not is_menu_type and not menu_items:
+        return {}
+
+    raw_eval: Any = None
+    try:
+        raw_eval = parm.eval()
+    except Exception:
+        pass
+
+    token = ""
+    try:
+        s = parm.evalAsString()
+        if s is not None and str(s) != "":
+            token = str(s)
+    except Exception:
+        token = ""
+
+    idx: int | None = None
+    if isinstance(raw_eval, int) and not isinstance(raw_eval, bool):
+        if 0 <= raw_eval < len(menu_items) or 0 <= raw_eval < len(menu_labels):
+            idx = raw_eval
+
+    if idx is not None and 0 <= idx < len(menu_items):
+        if not token or (token == str(raw_eval) and token not in menu_items):
+            token = menu_items[idx]
+    elif not token and isinstance(raw_eval, str):
+        token = raw_eval
+
+    if idx is None and token and menu_items:
+        try:
+            idx = menu_items.index(token)
+        except ValueError:
+            low_tok = token.lower()
+            for i, item in enumerate(menu_items):
+                if item.lower() == low_tok:
+                    idx = i
+                    break
+
+    label = ""
+    if idx is not None and 0 <= idx < len(menu_labels):
+        label = menu_labels[idx]
+
+    out: dict[str, str] = {}
+    if token:
+        out["menu_token"] = str(sanitize_value(token))
+    if label:
+        out["menu_label"] = str(sanitize_value(label))
+    return out
+
+
 def _collect_node_parms(
     node: Any,
     hou: Any,
@@ -440,16 +771,23 @@ def _collect_node_parms(
         pname_l = pname.lower()
         label_l = _safe_parm_label(parm).lower()
         tuple_l = ""
+        tuple_label_l = ""
         try:
             pt = parm.tuple()
             if pt is not None:
                 tuple_l = str(pt.name()).lower()
+                tuple_label_l = _safe_parm_tuple_label(pt).lower()
         except Exception:
             pass
 
         is_focused = bool(
             focus_parms_lower
-            and (pname_l in focus_parms_lower or tuple_l in focus_parms_lower or label_l in focus_parms_lower)
+            and (
+                pname_l in focus_parms_lower
+                or tuple_l in focus_parms_lower
+                or label_l in focus_parms_lower
+                or (tuple_label_l and tuple_label_l in focus_parms_lower)
+            )
         )
         if is_focused:
             focused.append(parm)
@@ -465,21 +803,75 @@ def _collect_node_parms(
 
     chosen = (focused + non_default)[:max_parms]
     result: dict[str, dict[str, Any]] = {}
+    multi_tuples: dict[str, Any] = {}
+
     for parm in chosen:
         pname = str(parm.name())
         folders, all_expanded, _ = inspect_parm_folders(parm)
-        result[pname] = {
+        tname = _safe_parm_tuple_name(parm)
+        entry: dict[str, Any] = {
             "value": _safe_parm_eval(parm),
             "label": _safe_parm_label(parm),
+            "tuple_name": tname,
             "is_default": _safe_parm_is_default(parm),
             "folders": folders,
             "all_folders_expanded": all_expanded,
         }
+        menu_info = _extract_menu_info(parm, hou)
+        if menu_info:
+            entry.update(menu_info)
+        result[pname] = entry
+
+        try:
+            pt = parm.tuple()
+            if pt is not None and len(pt) > 1 and _is_value_parm(pt[0], hou):
+                pt_name = str(pt.name())
+                if pt_name and pt_name not in multi_tuples:
+                    multi_tuples[pt_name] = pt
+        except Exception:
+            pass
+
+    # Add aggregated multi-component ParmTuple entries alongside scalar components
+    for pt_name, pt in multi_tuples.items():
+        if pt_name in result:
+            continue
+        try:
+            comp_parms = list(pt)
+            if len(comp_parms) <= 1:
+                continue
+            comp_values = [_safe_parm_eval(c) for c in comp_parms]
+            comp_names = [str(sanitize_value(str(c.name()))) for c in comp_parms]
+            try:
+                is_def = bool(pt.isAtDefault())
+            except Exception:
+                is_def = all(_safe_parm_is_default(c) for c in comp_parms)
+            folders, all_expanded, _ = inspect_parm_folders(comp_parms[0])
+            result[pt_name] = {
+                "value": comp_values,
+                "is_tuple": True,
+                "components": comp_names,
+                "label": _safe_parm_tuple_label(pt),
+                "is_default": is_def,
+                "folders": folders,
+                "all_folders_expanded": all_expanded,
+            }
+        except Exception:
+            continue
+
     return result
 
 
 def _resolve_target_network(hou: Any, selected: list[Any], focus_base_types: set[str]) -> Any:
-    """Pick target network: selected node's parent > first non-empty geo under /obj > /obj."""
+    """Pick target network: OBJ-only focus -> /obj > selected node's parent > first non-empty geo under /obj > /obj."""
+    has_pure_obj = any(t in _PURE_OBJ_NODE_TYPES for t in focus_base_types)
+    has_non_obj = any(t not in _OBJ_COMPATIBLE_TYPES for t in focus_base_types)
+    wants_obj_level = bool(focus_base_types) and has_pure_obj and not has_non_obj
+
+    if wants_obj_level:
+        obj = hou.node("/obj")
+        if obj is not None:
+            return obj
+
     if selected:
         parent = selected[0].parent()
         if parent is not None:
@@ -562,6 +954,7 @@ def _collect_snapshot_impl(
                 "path": npath,
                 "type": ntype,
                 "base_type": normalize_base_type(ntype),
+                "type_label": _safe_node_type_label(node),
             }
         )
 
@@ -658,6 +1051,7 @@ def _collect_snapshot_impl(
                 "path": npath,
                 "type": ntype,
                 "base_type": nbase,
+                "type_label": _safe_node_type_label(node),
                 "display_flag": _safe_flag(node, "isDisplayFlagSet"),
                 "render_flag": _safe_flag(node, "isRenderFlagSet"),
                 "bypass": _safe_flag(node, "isBypassed"),
@@ -674,6 +1068,8 @@ def _collect_snapshot_impl(
     except Exception:
         version = "unknown"
 
+    parm_rect_logical, parm_rect_physical, dpi_scale = _get_parm_pane_rects(hou)
+
     return {
         "ok": True,
         "timestamp": time.time(),
@@ -684,7 +1080,9 @@ def _collect_snapshot_impl(
         "selected_nodes": selected_summary,
         "nodes": nodes_out,
         "connections": connections_out,
-        "parm_pane_rect": _get_parm_pane_rect(hou),
+        "parm_pane_rect": parm_rect_logical,
+        "parm_pane_rect_physical": parm_rect_physical,
+        "dpi_scale": dpi_scale,
         "warnings": all_warnings,
         "errors": all_errors,
     }
@@ -819,7 +1217,8 @@ def _collect_parm_folder_state_impl(
     except Exception:
         is_visible_rule = True
 
-    return {
+    parm_rect_logical, parm_rect_physical, dpi_scale = _get_parm_pane_rects(hou)
+    resp: dict[str, Any] = {
         "ok": True,
         "node_path": str(sanitize_value(node.path())),
         "node_type": str(node.type().name()),
@@ -830,7 +1229,249 @@ def _collect_parm_folder_state_impl(
         "folders": folders,
         "all_folders_expanded": all_expanded,
         "first_collapsed_folder": first_collapsed,
-        "parm_pane_rect": _get_parm_pane_rect(hou),
+        "parm_pane_rect": parm_rect_logical,
+        "parm_pane_rect_physical": parm_rect_physical,
+        "dpi_scale": dpi_scale,
+    }
+
+    try:
+        pt = parm.tuple()
+        if pt is not None and len(pt) > 1:
+            resp["tuple_name"] = str(sanitize_value(str(pt.name())))
+            resp["tuple_value"] = [_safe_parm_eval(c) for c in pt]
+    except Exception:
+        pass
+
+    menu_info = _extract_menu_info(parm, hou)
+    if menu_info:
+        resp.update(menu_info)
+
+    return resp
+
+
+def _try_bool_methods(obj: Any, method_names: tuple[str, ...], default: bool = True) -> bool:
+    for mname in method_names:
+        fn = getattr(obj, mname, None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                continue
+    return default
+
+
+def _collect_ui_anchors_impl(max_panes: int = DEFAULT_MAX_PANES) -> dict[str, Any]:
+    """Read-only collection of Houdini desktop panes and SceneViewer physical UI anchors."""
+    hou = _import_hou()
+    clamped_panes = max(1, min(int(max_panes), MAX_PANES_LIMIT))
+
+    version = ""
+    try:
+        version = str(sanitize_value(str(hou.applicationVersionString())))
+    except Exception:
+        version = "unknown"
+
+    ui_avail = False
+    try:
+        ui_avail = bool(hou.isUIAvailable())
+    except Exception:
+        ui_avail = False
+
+    empty_scene_viewer: dict[str, Any] = {
+        "present": False,
+        "current_state": "",
+        "viewport_type": "",
+        "show_selection_bar": False,
+        "show_display_bar": False,
+        "show_operation_bar": False,
+        "show_stowbars": False,
+        "pane_rect_physical": None,
+        "left_toolbar_rect_physical": None,
+        "right_display_bar_rect_physical": None,
+        "left_stow_rect_physical": None,
+        "right_stow_rect_physical": None,
+    }
+
+    if not ui_avail:
+        return {
+            "ok": True,
+            "software": "houdini",
+            "version": version,
+            "ui_available": False,
+            "desktop_name": "",
+            "dpi_scale": 1.0,
+            "main_window_rect_physical": None,
+            "panes": [],
+            "scene_viewer": empty_scene_viewer,
+        }
+
+    geom_ctx = _get_ui_geometry_context(hou)
+    dpi_scale = float(geom_ctx["dpi_scale"])
+    main_win_rect_phys = geom_ctx["main_window_rect_physical"]
+    to_phys = geom_ctx["logical_to_physical"]
+
+    desktop: Any = None
+    try:
+        desktop = hou.ui.curDesktop()
+    except Exception:
+        desktop = None
+
+    desktop_name = ""
+    if desktop is not None:
+        try:
+            desktop_name = str(sanitize_value(str(desktop.name())))
+        except Exception:
+            desktop_name = ""
+
+    panes_out: list[dict[str, Any]] = []
+    sv_tab: Any = None
+    sv_rect_phys: list[int] | None = None
+
+    raw_tabs: list[Any] = []
+    if desktop is not None:
+        try:
+            raw_tabs = list(desktop.paneTabs())[:clamped_panes]
+        except Exception:
+            raw_tabs = []
+
+    sv_enum = getattr(getattr(hou, "paneTabType", None), "SceneViewer", None)
+
+    for tab in raw_tabs:
+        try:
+            tab_name = str(sanitize_value(str(tab.name())))
+        except Exception:
+            tab_name = ""
+
+        try:
+            tab_type_obj = tab.type()
+            tab_type = str(sanitize_value(_folder_type_name(tab_type_obj)))
+        except Exception:
+            tab_type_obj = None
+            tab_type = ""
+
+        try:
+            is_current = bool(tab.isCurrentTab()) if hasattr(tab, "isCurrentTab") else False
+        except Exception:
+            is_current = False
+
+        pwd_str = ""
+        if hasattr(tab, "pwd"):
+            try:
+                pwd_node = tab.pwd()
+                if pwd_node is not None:
+                    pwd_str = str(sanitize_value(str(pwd_node.path())))
+            except Exception:
+                pwd_str = ""
+
+        xywh: tuple[float, float, float, float] | None = None
+        try:
+            if hasattr(tab, "_qtScreenGeometry"):
+                xywh = _extract_rect_xywh(tab._qtScreenGeometry())
+        except Exception:
+            xywh = None
+
+        rect_logical = _xywh_to_x1y1x2y2(xywh)
+        rect_physical = to_phys(xywh)
+
+        panes_out.append(
+            {
+                "name": tab_name,
+                "type": tab_type,
+                "is_current": is_current,
+                "pwd": pwd_str,
+                "rect_logical": rect_logical,
+                "rect_physical": rect_physical,
+            }
+        )
+
+        is_sv = (sv_enum is not None and tab_type_obj == sv_enum) or tab_type == "SceneViewer"
+        if is_sv and (sv_tab is None or is_current):
+            sv_tab = tab
+            sv_rect_phys = rect_physical
+
+    scene_viewer_out = dict(empty_scene_viewer)
+    if sv_tab is not None:
+        current_state = ""
+        try:
+            if hasattr(sv_tab, "currentState"):
+                current_state = str(sanitize_value(str(sv_tab.currentState())))
+        except Exception:
+            current_state = ""
+
+        viewport_type = ""
+        try:
+            if hasattr(sv_tab, "curViewport"):
+                vp = sv_tab.curViewport()
+                if vp is not None and hasattr(vp, "type"):
+                    viewport_type = str(sanitize_value(_folder_type_name(vp.type())))
+        except Exception:
+            viewport_type = ""
+
+        show_selection_bar = _try_bool_methods(
+            sv_tab,
+            ("isShowingSelectionBar",),
+            default=True,
+        )
+        show_display_bar = _try_bool_methods(
+            sv_tab,
+            ("isShowingDisplayOptionsBar", "isShowingDisplayBar"),
+            default=True,
+        )
+        show_operation_bar = _try_bool_methods(
+            sv_tab,
+            ("isShowingOperationControlsBar", "isShowingOperationBar"),
+            default=True,
+        )
+        show_stowbars = _try_bool_methods(
+            sv_tab,
+            ("isShowingStowbars", "isShowingStowBars"),
+            default=True,
+        )
+
+        left_toolbar_rect: list[int] | None = None
+        right_display_rect: list[int] | None = None
+        left_stow_rect: list[int] | None = None
+        right_stow_rect: list[int] | None = None
+
+        if sv_rect_phys is not None and len(sv_rect_phys) == 4:
+            px1, py1, px2, py2 = sv_rect_phys
+            top_pad = int(round(48 * dpi_scale))
+            bar_w = int(round(46 * dpi_scale))
+            stow_w = max(8, int(round(16 * dpi_scale)))
+            y_top = min(py1 + top_pad, py2)
+
+            if show_selection_bar:
+                left_toolbar_rect = [px1, y_top, min(px1 + bar_w, px2), py2]
+            if show_display_bar:
+                right_display_rect = [max(px2 - bar_w, px1), y_top, px2, py2]
+            left_stow_rect = [px1, y_top, min(px1 + stow_w, px2), py2]
+            right_stow_rect = [max(px2 - stow_w, px1), y_top, px2, py2]
+
+        scene_viewer_out = {
+            "present": True,
+            "current_state": current_state,
+            "viewport_type": viewport_type,
+            "show_selection_bar": show_selection_bar,
+            "show_display_bar": show_display_bar,
+            "show_operation_bar": show_operation_bar,
+            "show_stowbars": show_stowbars,
+            "pane_rect_physical": sv_rect_phys,
+            "left_toolbar_rect_physical": left_toolbar_rect,
+            "right_display_bar_rect_physical": right_display_rect,
+            "left_stow_rect_physical": left_stow_rect,
+            "right_stow_rect_physical": right_stow_rect,
+        }
+
+    return {
+        "ok": True,
+        "software": "houdini",
+        "version": version,
+        "ui_available": True,
+        "desktop_name": desktop_name,
+        "dpi_scale": dpi_scale,
+        "main_window_rect_physical": main_win_rect_phys,
+        "panes": panes_out,
+        "scene_viewer": scene_viewer_out,
     }
 
 
@@ -838,6 +1479,7 @@ def _build_handler_class(
     health_fn: Callable[[], dict[str, Any]] | None = None,
     snapshot_fn: Callable[[list[str] | None, list[str] | None, int], dict[str, Any]] | None = None,
     parm_state_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
+    ui_anchors_fn: Callable[[int], dict[str, Any]] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a strict read-only HTTP request handler class."""
 
@@ -850,6 +1492,11 @@ def _build_handler_class(
     _parm_state = parm_state_fn or (
         lambda parm_name, node_path, node_type: _run_in_hou_thread(
             lambda: _collect_parm_folder_state_impl(parm_name, node_path, node_type)
+        )
+    )
+    _ui_anchors = ui_anchors_fn or (
+        lambda max_panes: _run_in_hou_thread(
+            lambda: _collect_ui_anchors_impl(max_panes)
         )
     )
 
@@ -908,7 +1555,7 @@ def _build_handler_class(
             # Drain small unread body before Connection: close so Windows loopback doesn't emit TCP RST (WinError 10053)
             self._drain_small_body()
             path = self._clean_path()
-            if path in ("/health", "/snapshot", "/parm_folder_state"):
+            if path in ("/health", "/snapshot", "/parm_folder_state", "/ui_anchors"):
                 self._send_json(405, {"ok": False, "error": "method not allowed on read-only endpoint"})
             else:
                 self._send_json(403, {"ok": False, "error": "forbidden: non-whitelist read-only endpoint"})
@@ -926,7 +1573,7 @@ def _build_handler_class(
 
         def do_POST(self) -> None:  # noqa: N802
             path = self._clean_path()
-            if path not in ("/snapshot", "/parm_folder_state"):
+            if path not in ("/snapshot", "/parm_folder_state", "/ui_anchors"):
                 self._reject_disallowed()
                 return
 
@@ -997,6 +1644,32 @@ def _build_handler_class(
                     self._send_json(500, {"ok": False, "error": str(sanitize_value(str(exc)))})
                 return
 
+            if path == "/ui_anchors":
+                unknown = set(payload.keys()) - _UI_ANCHORS_ALLOWED_KEYS
+                if unknown:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"disallowed parameters: {sorted(unknown)}"},
+                    )
+                    return
+
+                raw_max_panes = payload.get("max_panes", DEFAULT_MAX_PANES)
+                if isinstance(raw_max_panes, bool):
+                    self._send_json(400, {"ok": False, "error": "max_panes must be an integer"})
+                    return
+                try:
+                    max_panes_int = int(raw_max_panes)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "max_panes must be an integer"})
+                    return
+
+                try:
+                    data = _ui_anchors(max_panes_int)
+                    self._send_json(200, data)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(sanitize_value(str(exc)))})
+                return
+
         def do_PUT(self) -> None:  # noqa: N802
             self._reject_disallowed()
 
@@ -1022,6 +1695,7 @@ def start_readonly_bridge(
     _health_fn: Callable[[], dict[str, Any]] | None = None,
     _snapshot_fn: Callable[[list[str] | None, list[str] | None, int], dict[str, Any]] | None = None,
     _parm_state_fn: Callable[[str, str, str], dict[str, Any]] | None = None,
+    _ui_anchors_fn: Callable[[int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Start the local read-only Houdini bridge server on 127.0.0.1."""
     global _server_instance, _server_thread, _server_host, _server_port, _qt_dispatcher
@@ -1056,6 +1730,7 @@ def start_readonly_bridge(
             health_fn=_health_fn,
             snapshot_fn=_snapshot_fn,
             parm_state_fn=_parm_state_fn,
+            ui_anchors_fn=_ui_anchors_fn,
         )
         server = ThreadingHTTPServer((bind_host, resolved_port), handler_cls)
         server.daemon_threads = True

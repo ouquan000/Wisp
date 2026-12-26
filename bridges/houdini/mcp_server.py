@@ -6,7 +6,7 @@ Run as:
 Protocol compatibility:
 - Supports standard newline-delimited JSON-RPC 2.0 (MCP stdio transport)
   AND Content-Length framed JSON-RPC 2.0 transparently.
-- Strictly exposes ONLY 3 read-only tools backed by the loopback Houdini
+- Strictly exposes ONLY 4 read-only tools backed by the loopback Houdini
   read-only bridge at 127.0.0.1:<port>.
 """
 
@@ -19,7 +19,12 @@ import os
 import sys
 from typing import Any, BinaryIO
 
-from .hou_readonly_bridge import DEFAULT_BRIDGE_HOST, DEFAULT_MAX_NODES, get_bridge_port
+from .hou_readonly_bridge import (
+    DEFAULT_BRIDGE_HOST,
+    DEFAULT_MAX_NODES,
+    DEFAULT_MAX_PANES,
+    get_bridge_port,
+)
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 SERVER_NAME = "wisp-houdini-readonly-mcp"
@@ -101,6 +106,27 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["parm_name"],
+            "additionalProperties": False,
+        },
+        "annotations": dict(_READONLY_ANNOTATIONS),
+    },
+    {
+        "name": "houdini_get_ui_anchors",
+        "description": (
+            "Read-only lookup of Houdini desktop pane tabs, physical screen coordinates, "
+            "DPI scale, and SceneViewer toolbar/stowbar anchor rectangles."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_panes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 128,
+                    "default": DEFAULT_MAX_PANES,
+                    "description": "Maximum number of desktop pane tabs to return.",
+                },
+            },
             "additionalProperties": False,
         },
         "annotations": dict(_READONLY_ANNOTATIONS),
@@ -187,6 +213,11 @@ class HoudiniReadOnlyMcpServer:
                 if arguments.get("node_type"):
                     payload["node_type"] = str(arguments["node_type"]).strip()
                 data = self._call_bridge("POST", "/parm_folder_state", payload)
+        elif name == "houdini_get_ui_anchors":
+            payload = {}
+            if "max_panes" in arguments and arguments["max_panes"] is not None:
+                payload["max_panes"] = int(arguments["max_panes"])
+            data = self._call_bridge("POST", "/ui_anchors", payload)
         else:
             raise ValueError(f"disallowed tool: {name}")
 

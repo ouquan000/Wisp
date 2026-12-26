@@ -80,6 +80,11 @@ def _build_local_fallback(step: GuideStep, check_result: StepCheckResult) -> Tut
     passed_part = f"已做对：{'；'.join(passed[:4])}。" if passed else ""
     issue_msgs = [str(i.get("message") or "").strip() for i in issues if str(i.get("message") or "").strip()]
     issue_part = "；".join(issue_msgs[:3])
+    issue_categories = {str(i.get("category") or "").strip() for i in issues if isinstance(i, dict)}
+    bridge_issue = next(
+        (i for i in issues if isinstance(i, dict) and i.get("category") == "bridge_unavailable"),
+        None,
+    )
 
     if status == "matched":
         summary = passed_part or "本步所有必要条件均已满足。"
@@ -89,6 +94,10 @@ def _build_local_fallback(step: GuideStep, check_result: StepCheckResult) -> Tut
         summary = f"{passed_part}发现可自由调节差异（不算错）：{issue_part}".strip()
         impact = principle or "必要结构完全正确，数值或替代节点的差异只会带来风格/强度的不同，不会破坏流程。"
         suggestion = "如果当前视口效果是你喜欢的，直接继续下一步即可；如果想更贴近教程效果，再参考数值微调。"
+    elif "empty_scene" in issue_categories:
+        summary = issue_part or "当前 Houdini 场景为空，尚未创建本步所需的节点。"
+        impact = principle or "当前网络中还没有任何节点，因此本步的建模、连线或参数效果尚未建立。"
+        suggestion = "当前场景为空，请先按步骤提示在网络视图按 Tab 或通过工具架创建所需节点，再点击「检查这一步」。"
     elif status == "wrong_connection":
         summary = f"{passed_part}连线存在错接：{issue_part}".strip()
         impact = "接错上游节点或插错输入端口会让当前节点拿到错误的数据，导致造型异常或结果不对。"
@@ -106,9 +115,28 @@ def _build_local_fallback(step: GuideStep, check_result: StepCheckResult) -> Tut
         impact = "报错或警告可能导致节点计算失败，后续节点也无法正常显示。"
         suggestion = "请先查看该节点红/黄叹号提示，检查上游输入和参数类型，修复后再点检查。"
     else:
-        summary = issue_part or "当前证据不足，暂无法自动判断本步结果。"
-        impact = "本地检查器在缺少场景快照或结构化预期时不会强行判错。"
-        suggestion = "请确认 Houdini 只读桥已连接，或对照视频截图与文字说明自行核对后继续。"
+        if "no_expected_state" in issue_categories:
+            summary = issue_part or "当前步骤没有可自动核验的结构化预期，仅作操作参考。"
+            impact = "这一步属于视角观察、工具切换或自由练习环节，不涉及必须固定的节点结构。"
+            suggestion = "请对照视频截图与步骤说明自行确认画面效果，确认无误后直接进入下一步即可。"
+        elif bridge_issue is not None:
+            error_kind = str(bridge_issue.get("error_kind") or "not_connected").strip().lower()
+            if error_kind == "read_failed":
+                summary = issue_part or "Houdini 只读桥已连接，但读取当前场景状态时失败。"
+                impact = "本次场景采样返回异常，本地检查器无法拿到完整节点快照，因此不会强行判错。"
+                suggestion = "请检查 Houdini 是否正处于模态弹窗或卡顿状态，稍候重试「检查这一步」，或对照视频截图自行核对。"
+            else:
+                summary = issue_part or "尚未连接到 Houdini 只读桥，暂无法读取当前场景状态。"
+                impact = "未连接只读桥时本地检查器无法读取节点图，因此不会强行判错。"
+                suggestion = "请先通过练习场一键启动 Houdini 或在 Python Shell 中挂载只读桥，再点击「检查这一步」。"
+        elif "inconclusive_param" in issue_categories:
+            summary = issue_part or "缺少步骤前基准快照，暂无法自动确认该参数是否已调整。"
+            impact = "本地检查器在缺少前后对比基准时不会强行判错。"
+            suggestion = "请对照参数面板确认该项已按教程完成修改，然后继续下一步。"
+        else:
+            summary = issue_part or "当前证据不足，暂无法自动判断本步结果。"
+            impact = "本地检查器在证据不足时不会强行判错。"
+            suggestion = "请对照视频截图与文字说明自行核对后继续。"
 
     return TutorFeedback(
         status=status,

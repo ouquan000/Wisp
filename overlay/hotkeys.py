@@ -7,6 +7,8 @@ intended for AE / Blender / Houdini.
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
 import time
 from typing import Callable
@@ -148,6 +150,7 @@ class GlobalHotkeyMonitor:
 
         self._lock = threading.Lock()
         self._active_mods: set[str] = set()
+        self._mod_press_ts: dict[str, float] = {}
         self._expected_combo: tuple[frozenset[str], str] | None = None
         self._spotlight_active = False
         self._last_fire: dict[str, float] = {}
@@ -156,6 +159,33 @@ class GlobalHotkeyMonitor:
     def set_expected_hotkey(self, combo_str: str | None) -> None:
         with self._lock:
             self._expected_combo = parse_hotkey_combo(combo_str or "")
+
+    def sync_spotlight_state(self, active: bool) -> None:
+        """Keep hold-hotkey state aligned with HUD button toggle & step resets."""
+        with self._lock:
+            self._spotlight_active = bool(active)
+
+    def _heal_stuck_modifiers_locked(self) -> None:
+        """Self-heal modifier set using Win32 GetAsyncKeyState if a modifier appears stuck (>1.5s)."""
+        if sys.platform != "win32" or not self._active_mods:
+            return
+        now = time.monotonic()
+        try:
+            user32 = ctypes.windll.user32
+            vk_groups = {
+                "ctrl": (0x11, 0xA2, 0xA3),
+                "shift": (0x10, 0xA0, 0xA1),
+                "alt": (0x12, 0xA4, 0xA5),
+            }
+            for mod_name in list(self._active_mods):
+                if (now - self._mod_press_ts.get(mod_name, now)) < 1.5:
+                    continue
+                vks = vk_groups.get(mod_name, ())
+                if vks and not any((user32.GetAsyncKeyState(vk) & 0x8000) for vk in vks):
+                    self._active_mods.discard(mod_name)
+                    self._mod_press_ts.pop(mod_name, None)
+        except Exception:
+            pass
 
     def start(self) -> None:
         if self._listener is not None:
@@ -192,11 +222,13 @@ class GlobalHotkeyMonitor:
         with self._lock:
             if mod:
                 self._active_mods.add(mod)
+                self._mod_press_ts[mod] = time.monotonic()
                 return
 
             if not main:
                 return
 
+            self._heal_stuck_modifiers_locked()
             mods_now = frozenset(self._active_mods)
 
             # 1. Hold Alt+S -> spotlight dim mode
@@ -262,6 +294,7 @@ class GlobalHotkeyMonitor:
         with self._lock:
             if mod:
                 self._active_mods.discard(mod)
+                self._mod_press_ts.pop(mod, None)
                 if mod == "alt" and self._spotlight_active:
                     self._spotlight_active = False
                     turn_off = True

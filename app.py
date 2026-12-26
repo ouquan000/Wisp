@@ -213,7 +213,7 @@ def build_http_app() -> bottle.Bottle:
     def index():
         return bottle.static_file("index.html", root=str(UI_DIR))
 
-    @app.get("/<filename:re:(styles\\.css|api\\.js|app\\.js)>")
+    @app.get("/<filename:re:(tokens\\.css|styles\\.css|api\\.js|app\\.js)>")
     def static_assets(filename: str):
         return bottle.static_file(filename, root=str(UI_DIR))
 
@@ -624,7 +624,7 @@ def main() -> None:
         width=1260,
         height=820,
         min_size=(920, 620),
-        background_color="#111317",
+        background_color="#121418",
     )
     bridge.attach(window)
 

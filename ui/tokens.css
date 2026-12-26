@@ -1,0 +1,61 @@
+/* Quiet Workbench & Calm HUD — Shared Visual Tokens */
+
+:root {
+  /* Neutral Dark Surfaces */
+  --bg-canvas: #121418;
+  --bg-sidebar: #16191F;
+  --bg-surface: #1B1F27;
+  --bg-surface-elevated: #222732;
+  --bg-input: #0F1216;
+
+  /* Borders */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-default: rgba(255, 255, 255, 0.14);
+  --border-strong: rgba(255, 255, 255, 0.22);
+
+  /* High-Contrast Typography (>= WCAG AA 4.5:1 on dark surfaces) */
+  --text-primary: #EDF1F7;
+  --text-secondary: #A6B0C2;
+  --text-muted: #7D889B;
+
+  /* Single Fixed Primary Accent (never overridden by software profiles) */
+  --accent: #3EC6BA;
+  --accent-hover: #53D6CA;
+  --accent-fg: #091716;
+  --accent-soft: rgba(62, 198, 186, 0.12);
+  --accent-border: rgba(62, 198, 186, 0.34);
+
+  /* Restrained Semantic Colors */
+  --success: #4ADE80;
+  --success-soft: rgba(74, 222, 128, 0.12);
+  --success-border: rgba(74, 222, 128, 0.30);
+
+  --info: #60A5FA;
+  --info-soft: rgba(96, 165, 250, 0.12);
+  --info-border: rgba(96, 165, 250, 0.30);
+
+  --warning: #E5A93C;
+  --warning-soft: rgba(229, 169, 60, 0.11);
+  --warning-border: rgba(229, 169, 60, 0.30);
+
+  --danger: #F87171;
+  --danger-soft: rgba(248, 113, 113, 0.12);
+  --danger-border: rgba(248, 113, 113, 0.32);
+
+  /* Layout & Type Scale */
+  --sidebar-width: 272px;
+  --text-body: 14.5px;
+  --line-body: 1.65;
+  --measure-reading: 66ch;
+  --text-detail: 13.5px;
+  --text-meta: 12px;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --font-sans: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+}

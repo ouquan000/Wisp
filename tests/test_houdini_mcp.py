@@ -241,12 +241,48 @@ class TestBridgeSecurityAndMcpWithMockBridge(unittest.TestCase):
                 "parm_pane_rect": [1743, 186, 2559, 806],
             }
 
+        def fake_ui_anchors(max_panes: int) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "software": "houdini",
+                "version": "22.0.368",
+                "ui_available": True,
+                "desktop_name": "Build",
+                "dpi_scale": 1.25,
+                "main_window_rect_physical": [0, 0, 2560, 1440],
+                "panes": [
+                    {
+                        "name": "panetab1",
+                        "type": "SceneViewer",
+                        "is_current": True,
+                        "pwd": "/obj",
+                        "rect_logical": [0, 100, 1100, 1000],
+                        "rect_physical": [0, 125, 1375, 1250],
+                    }
+                ][:max_panes],
+                "scene_viewer": {
+                    "present": True,
+                    "current_state": "objview",
+                    "viewport_type": "Perspective",
+                    "show_selection_bar": True,
+                    "show_display_bar": True,
+                    "show_operation_bar": True,
+                    "show_stowbars": True,
+                    "pane_rect_physical": [0, 125, 1375, 1250],
+                    "left_toolbar_rect_physical": [0, 185, 58, 1250],
+                    "right_display_bar_rect_physical": [1317, 185, 1375, 1250],
+                    "left_stow_rect_physical": [0, 185, 20, 1250],
+                    "right_stow_rect_physical": [1355, 185, 1375, 1250],
+                },
+            }
+
         info = start_readonly_bridge(
             host="127.0.0.1",
             port=0,
             _health_fn=fake_health,
             _snapshot_fn=fake_snapshot,
             _parm_state_fn=fake_parm_state,
+            _ui_anchors_fn=fake_ui_anchors,
         )
         self.port = int(info["port"])
 
@@ -304,7 +340,12 @@ class TestBridgeSecurityAndMcpWithMockBridge(unittest.TestCase):
             tool_names = {t["name"] for t in tools}
             self.assertEqual(
                 tool_names,
-                {"houdini_health", "houdini_get_step_snapshot", "houdini_get_parm_folder_state"},
+                {
+                    "houdini_health",
+                    "houdini_get_step_snapshot",
+                    "houdini_get_parm_folder_state",
+                    "houdini_get_ui_anchors",
+                },
             )
             self.assertEqual(tool_names, ALLOWED_TOOL_NAMES)
             for tool in tools:

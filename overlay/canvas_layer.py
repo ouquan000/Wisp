@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from overlay.locator import enable_dpi_awareness, get_primary_screen_rect
+from overlay.locator import enable_dpi_awareness, get_primary_screen_rect, get_virtual_screen_rect
 
 # Win32 constants
 WS_POPUP = 0x80000000
@@ -385,6 +385,12 @@ class LuminousCanvasLayer:
             None,
         )
         self.hwnd = int(hwnd or 0)
+        if self.hwnd:
+            # Exclude Wisp overlay layer from screen captures so mss never re-captures our own glow/labels
+            try:
+                user32.SetWindowDisplayAffinity(wintypes.HWND(self.hwnd), ctypes.c_uint(0x00000011))
+            except Exception:
+                pass
         self._ready_event.set()
         if not self.hwnd:
             return
@@ -407,7 +413,9 @@ class LuminousCanvasLayer:
                     dirty = self._dirty
                     self._dirty = False
 
-                has_content = bool(st["highlight_rect"] or st["keycap_keys"] or st["spotlight"])
+                # Spotlight dim ONLY activates when a verified highlight_rect exists (never black out empty screen!)
+                effective_spotlight = bool(st["spotlight"] and st["highlight_rect"])
+                has_content = bool(st["highlight_rect"] or st["keycap_keys"] or effective_spotlight)
                 if not has_content:
                     if shown:
                         user32.ShowWindow(self.hwnd, SW_HIDE)
@@ -438,9 +446,9 @@ class LuminousCanvasLayer:
         keys: list[str],
         subtitle: str,
         anchor: tuple[int, int] | None,
-        screen_w: int,
-        screen_h: int,
+        screen_rect: tuple[int, int, int, int],
     ) -> tuple[int, int, int, int]:
+        vx1, vy1, vx2, vy2 = screen_rect
         f_key = _get_font(24, bold=True)
         f_sub = _get_font(15, bold=False)
         tmp_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
@@ -466,11 +474,11 @@ class LuminousCanvasLayer:
         if anchor is not None:
             cx, by = anchor
         else:
-            cx = screen_w // 2
-            by = screen_h - 120
+            cx = (vx1 + vx2) // 2
+            by = vy2 - 120
 
-        x1 = max(24, min(screen_w - box_w - 24, cx - box_w // 2))
-        y1 = max(24, min(screen_h - box_h - 24, by - box_h))
+        x1 = max(vx1 + 24, min(vx2 - box_w - 24, cx - box_w // 2))
+        y1 = max(vy1 + 24, min(vy2 - box_h - 24, by - box_h))
         return (x1, y1, x1 + box_w, y1 + box_h)
 
     def _compose_frame(
@@ -480,44 +488,45 @@ class LuminousCanvasLayer:
         pulse: float,
         flashing: bool,
     ) -> tuple[int, int, Image.Image]:
-        _, _, sw, sh = get_primary_screen_rect()
+        vx1, vy1, vx2, vy2 = get_virtual_screen_rect()
         h_rect = st["highlight_rect"]
         keys = st["keycap_keys"]
         subtitle = st["keycap_sub"]
-        spotlight = st["spotlight"]
+        # Spotlight ONLY draws when a verified highlight_rect exists (never blacks out empty screen)
+        spotlight = bool(st["spotlight"] and h_rect)
 
         k_rect = (
-            self._compute_keycap_box(keys, subtitle, st["keycap_anchor"], sw, sh)
+            self._compute_keycap_box(keys, subtitle, st["keycap_anchor"], (vx1, vy1, vx2, vy2))
             if keys
             else None
         )
 
         # Compute minimal bounding window unless spotlight dim is active
         if spotlight:
-            ox, oy, cw, ch = 0, 0, sw, sh
+            ox, oy, cw, ch = vx1, vy1, max(16, vx2 - vx1), max(16, vy2 - vy1)
         else:
             rects: list[tuple[int, int, int, int]] = []
             if h_rect:
-                # Extra padding for outer glow halo + floating label pill
+                # Extra padding for soft outer halo + floating label pill
                 rects.append(
                     (
-                        max(0, h_rect[0] - 42),
-                        max(0, h_rect[1] - 58),
-                        min(sw, h_rect[2] + 42),
-                        min(sh, h_rect[3] + 58),
+                        max(vx1, h_rect[0] - 32),
+                        max(vy1, h_rect[1] - 54),
+                        min(vx2, h_rect[2] + 32),
+                        min(vy2, h_rect[3] + 54),
                     )
                 )
             if k_rect:
                 rects.append(
                     (
-                        max(0, k_rect[0] - 24),
-                        max(0, k_rect[1] - 24),
-                        min(sw, k_rect[2] + 24),
-                        min(sh, k_rect[3] + 24),
+                        max(vx1, k_rect[0] - 24),
+                        max(vy1, k_rect[1] - 24),
+                        min(vx2, k_rect[2] + 24),
+                        min(vy2, k_rect[3] + 24),
                     )
                 )
             if not rects:
-                return 0, 0, Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+                return vx1, vy1, Image.new("RGBA", (8, 8), (0, 0, 0, 0))
             ox = min(r[0] for r in rects)
             oy = min(r[1] for r in rects)
             rx2 = max(r[2] for r in rects)
@@ -525,23 +534,22 @@ class LuminousCanvasLayer:
             cw = max(16, rx2 - ox)
             ch = max(16, ry2 - oy)
 
-        img = Image.new("RGBA", (cw, ch), (8, 11, 16, 168) if spotlight else (0, 0, 0, 0))
+        img = Image.new("RGBA", (cw, ch), (10, 13, 18, 138) if spotlight else (0, 0, 0, 0))
         draw = ImageDraw.Draw(img, "RGBA")
 
         # Punch a crisp transparent cutout inside the spotlight dim mask around target rect
         if spotlight and h_rect:
-            cx1 = max(0, h_rect[0] - ox - 10)
-            cy1 = max(0, h_rect[1] - oy - 10)
-            cx2 = min(cw, h_rect[2] - ox + 10)
-            cy2 = min(ch, h_rect[3] - oy + 10)
+            cx1 = max(0, h_rect[0] - ox - 8)
+            cy1 = max(0, h_rect[1] - oy - 8)
+            cx2 = min(cw, h_rect[2] - ox + 8)
+            cy2 = min(ch, h_rect[3] - oy + 8)
             cut_mask = Image.new("L", (cw, ch), 255)
-            ImageDraw.Draw(cut_mask).rounded_rectangle([cx1, cy1, cx2, cy2], radius=12, fill=0)
-            # Zero out alpha inside the cutout
+            ImageDraw.Draw(cut_mask).rounded_rectangle([cx1, cy1, cx2, cy2], radius=10, fill=0)
             a_ch = img.getchannel("A")
             img.putalpha(Image.composite(a_ch, Image.new("L", (cw, ch), 0), cut_mask))
             draw = ImageDraw.Draw(img, "RGBA")
 
-        # Draw breathing luminous highlight frame
+        # Draw restrained, crisp 2-layer highlight frame (no heavy neon bloom)
         if h_rect:
             hx1 = h_rect[0] - ox
             hy1 = h_rect[1] - oy
@@ -549,50 +557,39 @@ class LuminousCanvasLayer:
             hy2 = h_rect[3] - oy
             r, g, b = rgb
 
-            # 4 concentric soft glow halos
             glow_layers = (
-                (14, int(28 + 24 * pulse), 4),
-                (9, int(55 + 42 * pulse), 3),
-                (5, int(105 + 65 * pulse), 3),
-                (1, int(215 + 38 * pulse), 3),
+                (6, int(48 + 26 * pulse), 2),
+                (1, int(210 + 35 * pulse), 2),
             )
             for pad, alpha, width in glow_layers:
                 draw.rounded_rectangle(
                     [hx1 - pad, hy1 - pad, hx2 + pad, hy2 + pad],
-                    radius=10 + pad // 2,
+                    radius=8 + pad // 2,
                     outline=(r, g, b, min(255, alpha)),
                     width=width,
                 )
-            # Subtle inner white shimmer
-            draw.rounded_rectangle(
-                [hx1, hy1, hx2, hy2],
-                radius=9,
-                outline=(240, 252, 255, int(155 + 75 * pulse)),
-                width=1,
-            )
 
             # Floating pill tag above (or below if near top edge)
             label = st["highlight_label"].strip()
             if label:
-                f_lbl = _get_font(14, bold=True)
+                f_lbl = _get_font(13, bold=True)
                 tb = draw.textbbox((0, 0), label, font=f_lbl)
                 tw = tb[2] - tb[0]
                 th = tb[3] - tb[1]
-                pw = tw + 30
-                ph = th + 14
+                pw = tw + 28
+                ph = th + 12
                 px1 = max(4, min(cw - pw - 4, hx1))
-                py1 = hy1 - ph - 12 if hy1 - ph - 12 >= 4 else hy2 + 12
+                py1 = hy1 - ph - 10 if hy1 - ph - 10 >= 4 else hy2 + 10
                 draw.rounded_rectangle(
                     [px1, py1, px1 + pw, py1 + ph],
-                    radius=ph // 2,
-                    fill=(15, 19, 26, 228),
-                    outline=(r, g, b, 210),
+                    radius=8,
+                    fill=(19, 22, 27, 236),
+                    outline=(r, g, b, 195),
                     width=1,
                 )
-                # Glowing orb dot
                 dot_y = py1 + ph // 2
-                draw.ellipse([px1 + 10, dot_y - 4, px1 + 18, dot_y + 4], fill=(r, g, b, 255))
-                draw.text((px1 + 24, py1 + 5), label, fill=(238, 244, 250, 255), font=f_lbl)
+                draw.ellipse([px1 + 9, dot_y - 3, px1 + 15, dot_y + 3], fill=(r, g, b, 255))
+                draw.text((px1 + 21, py1 + 4), label, fill=(237, 241, 247, 255), font=f_lbl)
 
         # Draw luminous floating keycaps (hotkey / quick_search)
         if k_rect and keys:

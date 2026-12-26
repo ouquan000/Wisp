@@ -10,24 +10,39 @@
   const STAGE_LABELS = {
     queued: "排队中",
     download: "抓取视频与字幕",
-    routing: "自动识别领域与卡带",
-    subtitles: "读取画面硬字幕",
-    keyframes: "智能抽取关键帧",
-    ocr: "本地抄录参数面板",
-    planning: "大肥鱼看图拆步骤",
-    reviewing: "二号质检官交叉审稿",
-    saving: "生成图文笔记",
+    routing: "识别目标软件卡带",
+    subtitles: "提取画面字幕",
+    keyframes: "抽取高清关键帧",
+    ocr: "识别参数面板文字",
+    planning: "视觉模型拆解步骤",
+    reviewing: "交叉审稿与质检",
+    saving: "保存图文笔记",
     done: "全部完成",
-    error: "出现异常",
+    error: "处理异常",
   };
+
+  const PIPELINE_LOG_PATTERNS = [
+    /合并检查提示/,
+    /超时|timeout/i,
+    /降级|回退|fallback/i,
+    /承接上一段|前一段已|本段从\s*\d+:\d+/,
+    /分片|分段.*归属步骤为空/,
+    /自动质检.*(?:失败|跳过|未启用)/,
+    /字幕.*(?:截断|缺失|失败)/,
+    /重抽帧|补拍失败|OCR.*失败/i,
+    /模型.*(?:失败|异常|未返回)/,
+  ];
 
   const state = {
     profiles: [],
-    selectedProfileId: "auto",
+    bookshelfFilterProfileId: "all",
+    importProfileId: "auto",
     guides: [],
     currentGuide: null,
     currentFrames: [],
     onlyReview: false,
+    summaryExpanded: false,
+    openDisclosure: null,
     editingStepIndex: null,
     activeJobId: null,
     pollTimer: null,
@@ -62,74 +77,389 @@
 
   function formatDuration(sec) {
     const total = Math.max(0, Math.round(sec || 0));
-    const m = Math.floor(total / 60);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
+    if (h > 0) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
-  function applyProfileAccent(profileId) {
-    if (profileId === "auto") {
-      document.documentElement.style.setProperty("--accent", "#4FD1C5");
-      return;
-    }
-    const prof = state.profiles.find((p) => p.id === profileId);
-    const accent = (prof && prof.accent) || "#4FD1C5";
-    document.documentElement.style.setProperty("--accent", accent);
+  function getProfileMeta(profileId) {
+    const pid = String(profileId || "").trim();
+    const prof = state.profiles.find((p) => p.id === pid);
+    const shortName =
+      pid === "ae"
+        ? "AE"
+        : pid === "blender"
+          ? "Blender"
+          : pid === "houdini"
+            ? "Houdini"
+            : pid === "shader"
+              ? "Shader"
+              : (prof && prof.name) || pid || "通用";
+    return {
+      id: pid,
+      shortName,
+      fullName: (prof && prof.name) || shortName,
+      dotColor: (prof && prof.accent) || "#7D889B",
+    };
   }
 
-  function renderProfiles() {
+  /* ============================================================
+     Pure View Helpers (Read-only, never mutate or write guide.json)
+     ============================================================ */
+  function normalizeCompareKey(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/[\s，,。；;：:、！？!?（）()\[\]「」『』“”"'·—\-]+/g, "");
+  }
+
+  function tokenOverlapRatio(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (a.length >= 10 && b.length >= 10 && (a.includes(b) || b.includes(a))) {
+      return Math.min(a.length, b.length) / Math.max(a.length, b.length) >= 0.55 ? 0.9 : 0.72;
+    }
+    const grams = (str) => {
+      const set = new Set();
+      if (str.length < 2) {
+        set.add(str);
+        return set;
+      }
+      for (let i = 0; i < str.length - 1; i += 1) {
+        set.add(str.slice(i, i + 2));
+      }
+      return set;
+    };
+    const ga = grams(a);
+    const gb = grams(b);
+    let inter = 0;
+    ga.forEach((g) => {
+      if (gb.has(g)) inter += 1;
+    });
+    return (2 * inter) / Math.max(1, ga.size + gb.size);
+  }
+
+  function cleanSummaryForDisplay(rawSummary) {
+    const raw = String(rawSummary || "").trim();
+    if (!raw) return "";
+
+    const pieces = raw
+      .replace(/[。]\s*[；;]+|[；;]+\s*[。]/g, "。")
+      .split(/\s*[；;]\s*|\n+/)
+      .map((seg) => {
+        let s = seg.trim();
+        s = s.replace(
+          /^(?:本段|这一段|该段|第\s*\d+\s*(?:\/\s*\d+\s*)?段)(?:\s*[（(]\s*(?:第\s*)?\d+\s*\/\s*\d+\s*段?\s*[）)])?\s*[：:，,、]?\s*/,
+          ""
+        );
+        s = s.replace(
+          /(?:本段|第)\s*[（(]\s*(?:第\s*)?\d+\s*\/\s*\d+\s*段?\s*[）)]|第\s*\d+\s*\/\s*\d+\s*段/g,
+          ""
+        );
+        s = s.replace(/([。！？!?])\s*(?:本段|这一段|该段)\s*[：:，,、]?\s*/g, "$1");
+        s = s.replace(/[。]\s*[；;]+|[；;]+\s*[。]/g, "。");
+        s = s.replace(/[。]{2,}/g, "。").replace(/[；;]{2,}/g, "；");
+        s = s.replace(/^[\s，,；;：:。、]+|[\s，,；;：:。、]+$/g, "");
+        return s.trim();
+      })
+      .filter(Boolean);
+
+    const unique = [];
+    const seenKeys = [];
+    pieces.forEach((seg) => {
+      const key = normalizeCompareKey(seg);
+      if (!key) return;
+      let dupIdx = -1;
+      for (let i = 0; i < seenKeys.length; i += 1) {
+        if (tokenOverlapRatio(key, seenKeys[i]) >= 0.72) {
+          dupIdx = i;
+          break;
+        }
+      }
+      if (dupIdx === -1) {
+        unique.push(seg);
+        seenKeys.push(key);
+      } else if (seg.length > unique[dupIdx].length) {
+        unique[dupIdx] = seg;
+        seenKeys[dupIdx] = key;
+      }
+    });
+
+    if (!unique.length) return raw;
+    const sep = unique.some((seg) => seg.includes("。")) ? "。" : "；";
+    let joined = unique.join(sep);
+    joined = joined.replace(/[。]\s*[；;]+|[；;]+\s*[。]/g, "。").replace(/[。]{2,}/g, "。");
+    joined = joined.replace(/[；;，,：:]+$/, "");
+    if (joined && !/[。！？.!?]$/.test(joined)) {
+      joined += "。";
+    }
+    return joined;
+  }
+
+  function dedupeTextItems(items, threshold = 0.76) {
+    const result = [];
+    const keys = [];
+    (items || []).forEach((raw) => {
+      const text = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!text) return;
+      const key = normalizeCompareKey(text);
+      if (!key) return;
+      let dupIdx = -1;
+      for (let i = 0; i < keys.length; i += 1) {
+        if (tokenOverlapRatio(key, keys[i]) >= threshold) {
+          dupIdx = i;
+          break;
+        }
+      }
+      if (dupIdx === -1) {
+        result.push(text);
+        keys.push(key);
+      } else if (text.length > result[dupIdx].length) {
+        result[dupIdx] = text;
+        keys[dupIdx] = key;
+      }
+    });
+    return result;
+  }
+
+  function dedupePrerequisites(items) {
+    const raw = (items || []).map((x) => String(x || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    if (!raw.length) return [];
+    const carryOverRe = /(?:前文|前一段|上一段|已完成前\s*\d+\s*步)/;
+    const nonCarry = raw.filter((text) => !carryOverRe.test(text));
+    const base = nonCarry.length ? nonCarry : raw;
+    return dedupeTextItems(base, 0.62);
+  }
+
+  function classifyWarnings(warnings) {
+    const practicalRaw = [];
+    const logsRaw = [];
+    (warnings || []).forEach((item) => {
+      const text = String(item || "").trim();
+      if (!text) return;
+      const isLog = PIPELINE_LOG_PATTERNS.some((re) => re.test(text));
+      if (isLog) {
+        logsRaw.push(text);
+      } else {
+        practicalRaw.push(text);
+      }
+    });
+    return {
+      practicalWarnings: dedupeTextItems(practicalRaw, 0.78),
+      pipelineLogs: dedupeTextItems(logsRaw, 0.82),
+    };
+  }
+
+  function extractExpectedStateView(expectedState) {
+    if (!expectedState || typeof expectedState !== "object") return null;
+    const req =
+      expectedState.required && typeof expectedState.required === "object"
+        ? expectedState.required
+        : {};
+    const adj = Array.isArray(expectedState.adjustable) ? expectedState.adjustable : [];
+
+    const requiredItems = [];
+    if (Array.isArray(req.node_types) && req.node_types.length) {
+      requiredItems.push(`节点: ${req.node_types.join(", ")}`);
+    }
+    if (Array.isArray(req.connections) && req.connections.length) {
+      const conns = req.connections
+        .filter((c) => c && typeof c === "object")
+        .map((c) => `${c.from_type || "?"} → ${c.to_type || "?"}[in ${c.to_input ?? 0}]`);
+      if (conns.length) requiredItems.push(`连线: ${conns.join(" · ")}`);
+    }
+    if (req.display_node_type) {
+      requiredItems.push(`显示旗标(蓝灯): ${req.display_node_type}`);
+    }
+    if (Array.isArray(req.params) && req.params.length) {
+      const ps = req.params
+        .filter((p) => p && typeof p === "object")
+        .map((p) => {
+          const name = p.label || p.parm || "?";
+          if (p.expected !== undefined && p.expected !== null && p.op !== "truthy") {
+            const val = Array.isArray(p.expected) ? `[${p.expected.join(", ")}]` : String(p.expected);
+            return `${name}=${val}`;
+          }
+          return name;
+        });
+      if (ps.length) requiredItems.push(`必要参数: ${ps.join(" · ")}`);
+    }
+
+    const adjustableItems = adj
+      .filter((a) => a && typeof a === "object")
+      .map((a) => {
+        const name = a.label || a.parm || "?";
+        const ref =
+          a.reference !== undefined && a.reference !== null ? ` (参考 ${a.reference})` : "";
+        return `${name}${ref}`;
+      });
+
+    if (!requiredItems.length && !adjustableItems.length) return null;
+    return {
+      context: String(expectedState.context || "").trim(),
+      requiredItems,
+      adjustableItems,
+    };
+  }
+
+  function buildChapterAnchors(steps) {
+    const list = Array.isArray(steps) ? steps : [];
+    if (list.length < 10) return [];
+    const bucketCount = list.length >= 36 ? 6 : list.length >= 24 ? 5 : list.length >= 16 ? 4 : 3;
+    const anchors = [];
+    for (let b = 0; b < bucketCount; b += 1) {
+      const startIdx = Math.floor((b * list.length) / bucketCount);
+      const endIdx = Math.floor(((b + 1) * list.length) / bucketCount) - 1;
+      if (startIdx >= list.length || startIdx > endIdx) continue;
+      const first = list[startIdx];
+      const last = list[Math.min(endIdx, list.length - 1)];
+      const shortTopic = String(first.title || "").slice(0, 10);
+      anchors.push({
+        targetStepIndex: first.index,
+        rangeLabel: `${String(first.index).padStart(2, "0")}–${String(last.index).padStart(2, "0")}`,
+        tsLabel: first.timestamp_label || formatDuration(first.timestamp_sec),
+        topic: shortTopic,
+      });
+    }
+    return anchors;
+  }
+
+  /* ============================================================
+     Sidebar: Decoupled Bookshelf Filter + Import Software Select
+     ============================================================ */
+  function renderProfileFilterPills() {
     const host = $("profile-pills");
     host.innerHTML = "";
 
-    const autoBtn = document.createElement("button");
-    autoBtn.type = "button";
-    autoBtn.className = "profile-pill" + (state.selectedProfileId === "auto" ? " active" : "");
-    autoBtn.textContent = "✨ 自动识别";
-    autoBtn.title = "自动判断视频软件/领域，遇到新领域自动生成专属卡带";
-    autoBtn.addEventListener("click", () => {
-      state.selectedProfileId = "auto";
-      applyProfileAccent("auto");
-      renderProfiles();
+    const counts = {};
+    state.guides.forEach((g) => {
+      const pid = String(g.profile_id || "").trim();
+      counts[pid] = (counts[pid] || 0) + 1;
     });
-    host.appendChild(autoBtn);
 
-    state.profiles.forEach((p) => {
+    const knownIds = state.profiles.map((p) => p.id);
+    Object.keys(counts).forEach((pid) => {
+      if (pid && !knownIds.includes(pid)) {
+        knownIds.push(pid);
+      }
+    });
+
+    if (
+      state.bookshelfFilterProfileId !== "all" &&
+      !knownIds.includes(state.bookshelfFilterProfileId)
+    ) {
+      state.bookshelfFilterProfileId = "all";
+    }
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "profile-pill" + (state.bookshelfFilterProfileId === "all" ? " active" : "");
+    allBtn.innerHTML = `<span>全部</span><span class="profile-pill-count">${state.guides.length}</span>`;
+    allBtn.title = "显示书架中的全部笔记";
+    allBtn.addEventListener("click", () => {
+      state.bookshelfFilterProfileId = "all";
+      renderProfileFilterPills();
+      renderBookshelf();
+    });
+    host.appendChild(allBtn);
+
+    knownIds.forEach((pid) => {
+      const meta = getProfileMeta(pid);
+      const count = counts[pid] || 0;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "profile-pill" + (p.id === state.selectedProfileId ? " active" : "");
-      const shortName =
-        p.id === "ae"
-          ? "AE"
-          : p.id === "blender"
-            ? "Blender"
-            : p.id === "houdini"
-              ? "Houdini"
-              : p.name;
-      btn.textContent = shortName;
-      btn.title = `${p.name} ${p.version || ""}${p.auto_generated ? " · 自动生成" : ""}`.trim();
+      btn.className = "profile-pill" + (state.bookshelfFilterProfileId === pid ? " active" : "");
+      btn.title = `仅查看 ${meta.fullName} 笔记（共 ${count} 篇，不影响顶部导入设置）`;
+
+      const dot = document.createElement("span");
+      dot.className = "profile-dot";
+      dot.style.background = meta.dotColor;
+
+      const label = document.createElement("span");
+      label.textContent = meta.shortName;
+
+      const cnt = document.createElement("span");
+      cnt.className = "profile-pill-count";
+      cnt.textContent = String(count);
+
+      btn.append(dot, label, cnt);
       btn.addEventListener("click", () => {
-        state.selectedProfileId = p.id;
-        applyProfileAccent(p.id);
-        renderProfiles();
+        state.bookshelfFilterProfileId = pid;
+        renderProfileFilterPills();
+        renderBookshelf();
       });
       host.appendChild(btn);
     });
   }
 
+  function renderImportProfileSelect() {
+    const sel = $("import-profile-select");
+    const prev = state.importProfileId || "auto";
+    sel.innerHTML = "";
+
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    autoOpt.textContent = "导入软件：自动识别";
+    sel.appendChild(autoOpt);
+
+    state.profiles.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `导入：${p.name}`;
+      sel.appendChild(opt);
+    });
+
+    const hasPrev = prev === "auto" || state.profiles.some((p) => p.id === prev);
+    state.importProfileId = hasPrev ? prev : "auto";
+    sel.value = state.importProfileId;
+  }
+
   function renderBookshelf() {
     const host = $("guide-list");
-    $("guide-count").textContent = String(state.guides.length);
+    const filterId = state.bookshelfFilterProfileId;
+    const filtered =
+      filterId === "all"
+        ? state.guides
+        : state.guides.filter((g) => String(g.profile_id || "") === filterId);
+
+    $("guide-count").textContent =
+      filterId === "all"
+        ? String(state.guides.length)
+        : `${filtered.length}/${state.guides.length}`;
     host.innerHTML = "";
 
     if (!state.guides.length) {
       const p = document.createElement("div");
       p.className = "guide-empty-hint";
-      p.textContent = "书架还是空的，贴一条 B 站链接开始第一篇备课吧。";
+      p.textContent = "书架暂无笔记，在顶部粘贴教程链接或选择本地视频开始备课。";
       host.appendChild(p);
       return;
     }
 
-    state.guides.forEach((g) => {
+    if (!filtered.length) {
+      const meta = getProfileMeta(filterId);
+      const card = document.createElement("div");
+      card.className = "bookshelf-empty-card";
+      const msg = document.createElement("p");
+      msg.textContent = `「${meta.fullName}」分类下暂无笔记。`;
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "ghost-btn sm";
+      resetBtn.textContent = "查看全部笔记";
+      resetBtn.addEventListener("click", () => {
+        state.bookshelfFilterProfileId = "all";
+        renderProfileFilterPills();
+        renderBookshelf();
+      });
+      card.append(msg, resetBtn);
+      host.appendChild(card);
+      return;
+    }
+
+    filtered.forEach((g) => {
       const btn = document.createElement("button");
       btn.type = "button";
       const isActive = state.currentGuide && state.currentGuide.id === g.id;
@@ -141,12 +471,20 @@
 
       const meta = document.createElement("div");
       meta.className = "guide-item-meta";
-      const tag = document.createElement("span");
-      tag.className = "mini-tag";
-      tag.textContent = g.profile_id;
+
+      const profMeta = getProfileMeta(g.profile_id);
+      const swWrap = document.createElement("span");
+      swWrap.className = "guide-item-sw";
+      const dot = document.createElement("span");
+      dot.className = "profile-dot";
+      dot.style.background = profMeta.dotColor;
+      const swText = document.createElement("span");
+      swText.textContent = profMeta.shortName;
+      swWrap.append(dot, swText);
+
       const stepsSpan = document.createElement("span");
       stepsSpan.textContent = `${g.step_count} 步 · ${formatDuration(g.duration_sec)}`;
-      meta.append(tag, stepsSpan);
+      meta.append(swWrap, stepsSpan);
 
       if (typeof g.audit_score === "number") {
         const sc = document.createElement("span");
@@ -168,6 +506,226 @@
     });
   }
 
+  /* ============================================================
+     Right Workspace: Header + Disclosure Bar + Chapters + Steps
+     ============================================================ */
+  function renderDisclosureBar(guide) {
+    const bar = $("gv-disclosure-bar");
+    const panelsWrap = $("gv-disclosure-panels");
+    const prereqBtn = $("btn-disc-prereqs");
+    const warnBtn = $("btn-disc-warnings");
+    const auditBtn = $("btn-disc-audit");
+    const prereqPanel = $("gv-prereqs");
+    const warnPanel = $("gv-warnings");
+    const auditPanel = $("gv-audit");
+
+    const dedupedPrereqs = dedupePrerequisites(guide.prerequisites || []);
+    const { practicalWarnings, pipelineLogs } = classifyWarnings(guide.warnings || []);
+    const audit = guide.audit && typeof guide.audit === "object" ? guide.audit : {};
+    const hasAudit = Boolean(
+      typeof audit.score === "number" ||
+        audit.coverage_note ||
+        (audit.remaining_issues || []).length ||
+        pipelineLogs.length
+    );
+
+    const availableKeys = [];
+    if (dedupedPrereqs.length) availableKeys.push("prereqs");
+    if (practicalWarnings.length) availableKeys.push("warnings");
+    if (hasAudit) availableKeys.push("audit");
+
+    if (!availableKeys.length) {
+      bar.classList.add("hidden");
+      state.openDisclosure = null;
+      return;
+    }
+    bar.classList.remove("hidden");
+
+    if (state.openDisclosure && !availableKeys.includes(state.openDisclosure)) {
+      state.openDisclosure = null;
+    }
+
+    // 1. Prerequisites pill & panel
+    if (dedupedPrereqs.length) {
+      prereqBtn.classList.remove("hidden");
+      prereqBtn.classList.toggle("active", state.openDisclosure === "prereqs");
+      prereqBtn.setAttribute("aria-expanded", String(state.openDisclosure === "prereqs"));
+      prereqBtn.innerHTML =
+        `<span>开始前准备</span>` +
+        `<span class="disc-count">(${dedupedPrereqs.length})</span>` +
+        `<span class="disc-chevron" aria-hidden="true">▾</span>`;
+
+      prereqPanel.innerHTML = "";
+      const head = document.createElement("div");
+      head.className = "disclosure-panel-head";
+      head.textContent = `已归并分段重复条件，共 ${dedupedPrereqs.length} 项`;
+      const list = document.createElement("div");
+      list.className = "prereq-list";
+      dedupedPrereqs.forEach((p) => {
+        const chip = document.createElement("span");
+        chip.className = "prereq-chip";
+        chip.textContent = p;
+        list.appendChild(chip);
+      });
+      prereqPanel.append(head, list);
+    } else {
+      prereqBtn.classList.add("hidden");
+      prereqPanel.innerHTML = "";
+    }
+
+    // 2. Practical warnings pill & panel
+    if (practicalWarnings.length) {
+      warnBtn.classList.remove("hidden");
+      warnBtn.classList.toggle("active", state.openDisclosure === "warnings");
+      warnBtn.setAttribute("aria-expanded", String(state.openDisclosure === "warnings"));
+      warnBtn.innerHTML =
+        `<span>避坑与提醒</span>` +
+        `<span class="disc-count">(${practicalWarnings.length})</span>` +
+        `<span class="disc-chevron" aria-hidden="true">▾</span>`;
+
+      warnPanel.innerHTML = "";
+      const head = document.createElement("div");
+      head.className = "disclosure-panel-head";
+      head.textContent = `实操注意事项（共 ${practicalWarnings.length} 条）`;
+      const ul = document.createElement("ul");
+      ul.className = "tip-list";
+      practicalWarnings.forEach((w) => {
+        const li = document.createElement("li");
+        li.className = "tip-item";
+        li.textContent = w;
+        ul.appendChild(li);
+      });
+      warnPanel.append(head, ul);
+    } else {
+      warnBtn.classList.add("hidden");
+      warnPanel.innerHTML = "";
+    }
+
+    // 3. Audit report + routed pipeline logs pill & panel
+    if (hasAudit) {
+      const remainingIssues = Array.isArray(audit.remaining_issues)
+        ? audit.remaining_issues.filter(Boolean)
+        : [];
+      const pendingAuditCount = remainingIssues.length + pipelineLogs.length;
+
+      auditBtn.classList.remove("hidden");
+      auditBtn.classList.toggle("active", state.openDisclosure === "audit");
+      auditBtn.setAttribute("aria-expanded", String(state.openDisclosure === "audit"));
+      const scoreHtml =
+        typeof audit.score === "number"
+          ? `<span>质检报告</span><span class="disc-score-tag">· ${audit.score}分</span>`
+          : `<span>质检与日志</span>`;
+      const issueHtml =
+        pendingAuditCount > 0
+          ? `<span class="disc-issue-badge">${pendingAuditCount} 项疑点</span>`
+          : "";
+      auditBtn.innerHTML = `${scoreHtml}${issueHtml}<span class="disc-chevron" aria-hidden="true">▾</span>`;
+
+      auditPanel.innerHTML = "";
+      if (typeof audit.score === "number" || audit.coverage_note || audit.reviewer_model) {
+        const head = document.createElement("div");
+        head.className = "audit-head";
+        const badge = document.createElement("span");
+        badge.className = "audit-score-pill";
+        badge.textContent =
+          typeof audit.score === "number" ? `质检 ${audit.score}/100` : "自动质检";
+        const stats = document.createElement("span");
+        stats.className = "audit-stats";
+        const revName = (audit.reviewer_model || "").split(":").pop() || "交叉审稿模型";
+        stats.textContent = `审稿：${revName} · 补参数 ${audit.patched_count || 0} · 补漏 ${audit.added_count || 0} · 去重 ${audit.removed_count || 0}`;
+        head.append(badge, stats);
+        auditPanel.appendChild(head);
+      }
+
+      if (audit.coverage_note) {
+        const note = document.createElement("p");
+        note.className = "audit-note";
+        note.textContent = audit.coverage_note;
+        auditPanel.appendChild(note);
+      }
+
+      if (remainingIssues.length) {
+        const sub = document.createElement("div");
+        sub.className = "audit-subhead";
+        sub.textContent = `未决疑点（${remainingIssues.length}）`;
+        const ul = document.createElement("ul");
+        ul.className = "audit-issues";
+        remainingIssues.forEach((iss) => {
+          const li = document.createElement("li");
+          li.textContent = iss;
+          ul.appendChild(li);
+        });
+        auditPanel.append(sub, ul);
+      }
+
+      if (pipelineLogs.length) {
+        const sub = document.createElement("div");
+        sub.className = "audit-subhead";
+        sub.textContent = `分流出的系统与模型日志（${pipelineLogs.length}）`;
+        const ul = document.createElement("ul");
+        ul.className = "pipeline-log-list";
+        pipelineLogs.forEach((log) => {
+          const li = document.createElement("li");
+          li.textContent = log;
+          ul.appendChild(li);
+        });
+        auditPanel.append(sub, ul);
+      }
+    } else {
+      auditBtn.classList.add("hidden");
+      auditPanel.innerHTML = "";
+    }
+
+    const activeKey = state.openDisclosure;
+    panelsWrap.classList.toggle("hidden", !activeKey);
+    prereqPanel.classList.toggle("hidden", activeKey !== "prereqs");
+    warnPanel.classList.toggle("hidden", activeKey !== "warnings");
+    auditPanel.classList.toggle("hidden", activeKey !== "audit");
+  }
+
+  function toggleDisclosure(key) {
+    state.openDisclosure = state.openDisclosure === key ? null : key;
+    if (state.currentGuide) {
+      renderDisclosureBar(state.currentGuide);
+    }
+  }
+
+  function renderChapterBar(steps) {
+    const host = $("gv-chapter-bar");
+    host.innerHTML = "";
+    const anchors = buildChapterAnchors(steps);
+    if (!anchors.length) {
+      host.classList.add("hidden");
+      return;
+    }
+
+    host.classList.remove("hidden");
+    const lbl = document.createElement("span");
+    lbl.className = "chapter-bar-label";
+    lbl.textContent = "阶段快跳";
+    host.appendChild(lbl);
+
+    anchors.forEach((a) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chapter-pill";
+      btn.title = `跳转到第 ${a.targetStepIndex} 步（${a.tsLabel}）`;
+      btn.innerHTML =
+        `<span class="chapter-pill-ts">${a.tsLabel}</span>` +
+        `<span>${a.rangeLabel} · ${a.topic}</span>`;
+      btn.addEventListener("click", () => {
+        const el = document.getElementById(`step-card-${a.targetStepIndex}`);
+        if (!el) return;
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        el.classList.remove("flash-focus");
+        void el.offsetWidth;
+        el.classList.add("flash-focus");
+        setTimeout(() => el.classList.remove("flash-focus"), 1100);
+      });
+      host.appendChild(btn);
+    });
+  }
+
   function renderGuideView() {
     const guide = state.currentGuide;
     if (!guide) {
@@ -179,96 +737,87 @@
     $("empty-state").classList.add("hidden");
     $("guide-view").classList.remove("hidden");
 
-    $("gv-title").textContent = guide.title;
-    $("gv-summary").textContent = guide.summary || "";
-    $("gv-summary").classList.toggle("hidden", !guide.summary);
+    const allSteps = guide.steps || [];
+    const reviewCount = allSteps.filter((s) => s.needs_review && !s.verified).length;
+    const verifiedCount = allSteps.filter((s) => s.verified).length;
+    const profMeta = getProfileMeta(guide.profile_id);
 
-    const reviewCount = (guide.steps || []).filter((s) => s.needs_review && !s.verified).length;
-    const verifiedCount = (guide.steps || []).filter((s) => s.verified).length;
+    // 1. Compact property meta bar with 6px software color dot
+    const meta = $("gv-meta");
+    meta.innerHTML = "";
+
+    const swItem = document.createElement("span");
+    swItem.className = "meta-item meta-sw";
+    const swDot = document.createElement("span");
+    swDot.className = "profile-dot";
+    swDot.style.background = profMeta.dotColor;
+    const swTxt = document.createElement("span");
+    swTxt.textContent = guide.software_name || profMeta.fullName;
+    swItem.append(swDot, swTxt);
+    meta.appendChild(swItem);
+
+    const addMetaItem = (text, cls = "") => {
+      const sep = document.createElement("span");
+      sep.className = "meta-sep";
+      sep.textContent = "·";
+      const span = document.createElement("span");
+      span.className = `meta-item ${cls}`.trim();
+      span.textContent = text;
+      meta.append(sep, span);
+    };
+
+    if (guide.uploader) addMetaItem(`UP ${guide.uploader}`);
+    addMetaItem(formatDuration(guide.duration_sec));
+    addMetaItem(`${allSteps.length} 步`);
+    if (guide.subtitle_source && guide.subtitle_source !== "none") {
+      addMetaItem(`字幕 ${guide.subtitle_source}`);
+    }
+
+    const progSep = document.createElement("span");
+    progSep.className = "meta-sep";
+    progSep.textContent = "·";
+    const prog = document.createElement("span");
+    prog.className = "meta-item meta-progress";
+    prog.innerHTML = `已核对 <strong>${verifiedCount}/${allSteps.length}</strong>`;
+    meta.append(progSep, prog);
+
+    if (reviewCount > 0) {
+      addMetaItem(`${reviewCount} 步待核对`, "meta-review-flag");
+    }
+
+    // 2. Title & actions
+    $("gv-title").textContent = guide.title;
 
     const filterBtn = $("btn-filter-review");
     filterBtn.classList.toggle("active", state.onlyReview);
-    filterBtn.textContent = reviewCount > 0 ? `只看待核对 (${reviewCount})` : "全部清晰";
+    filterBtn.textContent = reviewCount > 0 ? `只看待核对 (${reviewCount})` : "只看待核对 (0)";
+    filterBtn.disabled = reviewCount === 0 && !state.onlyReview;
 
-    const meta = $("gv-meta");
-    meta.innerHTML = "";
-    const metaItems = [
-      `软件：${guide.software_name}`,
-      `UP 主：${guide.uploader || "未知"}`,
-      `时长：${formatDuration(guide.duration_sec)}`,
-      `字幕：${guide.subtitle_source || "无"}`,
-      `进度：已核对 ${verifiedCount}/${(guide.steps || []).length}`,
-    ];
-    metaItems.forEach((t) => {
-      const span = document.createElement("span");
-      span.textContent = t;
-      meta.appendChild(span);
-    });
+    const sourceBtn = $("btn-open-source");
+    sourceBtn.disabled = !guide.source_url;
 
-    const auditHost = $("gv-audit");
-    const audit = guide.audit || {};
-    if (audit && (typeof audit.score === "number" || audit.coverage_note)) {
-      auditHost.classList.remove("hidden");
-      auditHost.innerHTML = "";
-      const head = document.createElement("div");
-      head.className = "audit-head";
-      const badge = document.createElement("span");
-      badge.className = "audit-score-pill";
-      badge.textContent =
-        typeof audit.score === "number" ? `质检健康分 ${audit.score}/100` : "自动质检";
-      const stats = document.createElement("span");
-      stats.className = "audit-stats";
-      const revName = (audit.reviewer_model || "").split(":").pop() || "二号模型";
-      stats.textContent = `审稿：${revName} · 补参数 ${audit.patched_count || 0} · 补漏 ${audit.added_count || 0} · 去重 ${audit.removed_count || 0}`;
-      head.append(badge, stats);
-      auditHost.appendChild(head);
-
-      if (audit.coverage_note) {
-        const note = document.createElement("p");
-        note.className = "audit-note";
-        note.textContent = audit.coverage_note;
-        auditHost.appendChild(note);
-      }
-      if ((audit.remaining_issues || []).length) {
-        const ul = document.createElement("ul");
-        ul.className = "audit-issues";
-        audit.remaining_issues.forEach((iss) => {
-          const li = document.createElement("li");
-          li.textContent = iss;
-          ul.appendChild(li);
-        });
-        auditHost.appendChild(ul);
-      }
+    // 3. Purified read-only summary (clamped to 3 lines by default)
+    const cleanedSummary = cleanSummaryForDisplay(guide.summary);
+    const summaryWrap = $("gv-summary-wrap");
+    const summaryEl = $("gv-summary");
+    const toggleBtn = $("btn-toggle-summary");
+    if (cleanedSummary) {
+      summaryWrap.classList.remove("hidden");
+      summaryEl.textContent = cleanedSummary;
+      summaryEl.classList.toggle("is-clamped", !state.summaryExpanded);
+      const needsToggle = cleanedSummary.length > 110;
+      toggleBtn.classList.toggle("hidden", !needsToggle);
+      toggleBtn.textContent = state.summaryExpanded ? "收起摘要" : "展开摘要";
     } else {
-      auditHost.classList.add("hidden");
+      summaryWrap.classList.add("hidden");
+      summaryEl.textContent = "";
+      toggleBtn.classList.add("hidden");
     }
 
-    const warnHost = $("gv-warnings");
-    warnHost.innerHTML = "";
-    (guide.warnings || []).forEach((w) => {
-      const box = document.createElement("div");
-      box.className = "notice-box";
-      box.textContent = w;
-      warnHost.appendChild(box);
-    });
+    // 4. Compact disclosure bar (default collapsed)
+    renderDisclosureBar(guide);
 
-    const preHost = $("gv-prereqs");
-    preHost.innerHTML = "";
-    if ((guide.prerequisites || []).length) {
-      preHost.classList.remove("hidden");
-      const label = document.createElement("span");
-      label.textContent = "开始前准备：";
-      preHost.appendChild(label);
-      guide.prerequisites.forEach((p) => {
-        const chip = document.createElement("span");
-        chip.className = "prereq-chip";
-        chip.textContent = p;
-        preHost.appendChild(chip);
-      });
-    } else {
-      preHost.classList.add("hidden");
-    }
-
+    // 5. Chapter quick-jump bar + steps list
     renderStepsList(guide);
   }
 
@@ -281,6 +830,8 @@
       ? allSteps.filter((s) => s.needs_review && !s.verified)
       : allSteps;
 
+    renderChapterBar(steps);
+
     state.lightboxFrames = allSteps
       .filter((s) => s.frame_file)
       .map((s) => ({
@@ -290,14 +841,25 @@
 
     if (!steps.length) {
       const doneBox = document.createElement("div");
-      doneBox.className = "notice-box";
-      doneBox.textContent = "当前没有待核对的步骤，可以取消“只看待核对”查看完整笔记。";
+      doneBox.className = "empty-filter-notice";
+      const txt = document.createElement("span");
+      txt.textContent = "当前没有待核对的步骤，全部步骤已核对清晰。";
+      const showAllBtn = document.createElement("button");
+      showAllBtn.type = "button";
+      showAllBtn.className = "ghost-btn sm";
+      showAllBtn.textContent = "显示全部步骤";
+      showAllBtn.addEventListener("click", () => {
+        state.onlyReview = false;
+        renderGuideView();
+      });
+      doneBox.append(txt, showAllBtn);
       host.appendChild(doneBox);
       return;
     }
 
     steps.forEach((step) => {
       const card = document.createElement("article");
+      card.id = `step-card-${step.index}`;
       card.className =
         "step-card" +
         (step.verified ? " verified" : step.needs_review ? " needs-review" : "");
@@ -321,6 +883,46 @@
         tsEl.textContent = step.timestamp_label || formatDuration(step.timestamp_sec);
         top.append(idxEl, titleEl, tsEl);
 
+        if (step.verified) {
+          const st = document.createElement("span");
+          st.className = "step-status-badge is-verified";
+          st.textContent = "已核对";
+          top.appendChild(st);
+        } else if (step.needs_review) {
+          const st = document.createElement("span");
+          st.className = "step-status-badge is-pending";
+          st.textContent = "待核对";
+          top.appendChild(st);
+        }
+        body.appendChild(top);
+
+        if (step.goal) {
+          const goalEl = document.createElement("p");
+          goalEl.className = "step-goal";
+          const strong = document.createElement("strong");
+          strong.textContent = "目标：";
+          goalEl.append(strong, document.createTextNode(step.goal));
+          body.appendChild(goalEl);
+        }
+
+        if (Array.isArray(step.ui_path) && step.ui_path.length) {
+          const pathRow = document.createElement("div");
+          pathRow.className = "step-ui-path";
+          step.ui_path.forEach((seg, idx) => {
+            if (idx > 0) {
+              const sep = document.createElement("span");
+              sep.className = "ui-path-sep";
+              sep.textContent = "›";
+              pathRow.appendChild(sep);
+            }
+            const crumb = document.createElement("span");
+            crumb.className = "ui-path-crumb";
+            crumb.textContent = seg;
+            pathRow.appendChild(crumb);
+          });
+          body.appendChild(pathRow);
+        }
+
         const badges = document.createElement("div");
         badges.className = "step-badges";
         const actChip = document.createElement("span");
@@ -340,12 +942,12 @@
           panelEl.textContent = `面板：${step.panel}`;
           badges.appendChild(panelEl);
         }
+        body.appendChild(badges);
 
         const instr = document.createElement("p");
         instr.className = "step-instruction";
         instr.textContent = step.instruction;
-
-        body.append(top, badges, instr);
+        body.appendChild(instr);
 
         if ((step.params || []).length) {
           const table = document.createElement("table");
@@ -368,17 +970,75 @@
           body.appendChild(table);
         }
 
-        if (step.reason) {
-          const reason = document.createElement("p");
-          reason.className = "step-reason";
-          reason.textContent = `作用：${step.reason}`;
-          body.appendChild(reason);
+        const principleText = String(step.principle || step.reason || "").trim();
+        if (principleText) {
+          const quote = document.createElement("blockquote");
+          quote.className = "step-principle";
+          const strong = document.createElement("strong");
+          strong.textContent = "原理 / 作用：";
+          quote.append(strong, document.createTextNode(principleText));
+          body.appendChild(quote);
+        }
+
+        const expectedView = extractExpectedStateView(step.expected_state);
+        if (expectedView) {
+          const details = document.createElement("details");
+          details.className = "step-expected";
+          const summary = document.createElement("summary");
+          const parts = [];
+          if (expectedView.requiredItems.length) {
+            parts.push(`必要条件 ${expectedView.requiredItems.length} 项`);
+          }
+          if (expectedView.adjustableItems.length) {
+            parts.push(`可自由调节 ${expectedView.adjustableItems.length} 项`);
+          }
+          summary.innerHTML =
+            `<span class="expected-chevron" aria-hidden="true">▸</span>` +
+            `<span>核验规则 · ${parts.join(" / ")}</span>`;
+
+          const expBody = document.createElement("div");
+          expBody.className = "expected-body";
+          if (expectedView.requiredItems.length) {
+            const grp = document.createElement("div");
+            grp.className = "expected-group";
+            const tag = document.createElement("span");
+            tag.className = "expected-tag required";
+            tag.textContent = "必要条件";
+            const vals = document.createElement("span");
+            vals.className = "expected-items";
+            vals.textContent = expectedView.requiredItems.join(" ； ");
+            grp.append(tag, vals);
+            expBody.appendChild(grp);
+          }
+          if (expectedView.adjustableItems.length) {
+            const grp = document.createElement("div");
+            grp.className = "expected-group";
+            const tag = document.createElement("span");
+            tag.className = "expected-tag adjustable";
+            tag.textContent = "可自由调节";
+            const vals = document.createElement("span");
+            vals.className = "expected-items";
+            vals.textContent = expectedView.adjustableItems.join(" · ");
+            grp.append(tag, vals);
+            expBody.appendChild(grp);
+          }
+
+          details.append(summary, expBody);
+          body.appendChild(details);
         }
 
         if (step.needs_review && !step.verified) {
           const callout = document.createElement("div");
           callout.className = "review-callout";
-          callout.textContent = `待核对：${step.review_note || "请对照右侧原视频截图确认数值或操作细节"}`;
+          const lbl = document.createElement("span");
+          lbl.className = "review-callout-label";
+          lbl.textContent = "待核对：";
+          callout.append(
+            lbl,
+            document.createTextNode(
+              step.review_note || "请对照右侧原视频截图确认数值或操作细节"
+            )
+          );
           body.appendChild(callout);
         }
 
@@ -405,7 +1065,7 @@
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "ghost-btn sm";
-        editBtn.textContent = "微调此步";
+        editBtn.textContent = "编辑步骤";
         editBtn.addEventListener("click", () => {
           state.editingStepIndex = step.index;
           renderStepsList(guide);
@@ -414,12 +1074,12 @@
         const guideFromHereBtn = document.createElement("button");
         guideFromHereBtn.type = "button";
         guideFromHereBtn.className = "ghost-btn sm";
-        guideFromHereBtn.textContent = "✨ 从这步带路";
-        guideFromHereBtn.title = "直接从这一步召唤透明小光灵悬浮引导";
+        guideFromHereBtn.textContent = "从此步跟练";
+        guideFromHereBtn.title = "从当前步骤启动悬浮引导层";
         guideFromHereBtn.addEventListener("click", async () => {
           try {
             await window.wispApi.launchWisp(guide.id, step.index);
-            showToast(`小光灵已从第 ${step.index} 步起飞！`);
+            showToast(`已从第 ${step.index} 步启动悬浮跟练`);
           } catch (err) {
             showError(err.message);
           }
@@ -494,7 +1154,7 @@
         </div>
       </div>
       <div class="field">
-        <label>参考截图（如模型配错了图，可切换同视频其他帧）</label>
+        <label>参考截图（如配图偏差，可切换同视频其他帧）</label>
         <select name="frame_file"></select>
       </div>
       <div class="field">
@@ -506,9 +1166,9 @@
         <textarea name="params_raw"></textarea>
       </div>
       <div class="step-tools">
-        <button type="submit" class="primary-btn" style="height:30px;padding:0 14px;font-size:12.5px;">保存并同步笔记</button>
+        <button type="submit" class="primary-btn edit-save-btn">保存并同步笔记</button>
         <button type="button" class="ghost-btn sm" data-cancel>取消</button>
-        <button type="button" class="ghost-btn sm danger" data-delete-step style="margin-left:auto;">删除此步</button>
+        <button type="button" class="ghost-btn sm danger edit-delete-btn" data-delete-step>删除此步</button>
       </div>
     `;
 
@@ -598,6 +1258,9 @@
     return form;
   }
 
+  /* ============================================================
+     Lightbox, Guide Loading & Import Flow
+     ============================================================ */
   function openLightbox(index) {
     if (!state.lightboxFrames.length) return;
     state.lightboxIndex = (index + state.lightboxFrames.length) % state.lightboxFrames.length;
@@ -614,6 +1277,7 @@
   async function refreshBookshelfOnly() {
     const data = await window.wispApi.listGuides();
     state.guides = data.guides || [];
+    renderProfileFilterPills();
     renderBookshelf();
   }
 
@@ -622,6 +1286,8 @@
       hideError();
       state.editingStepIndex = null;
       state.onlyReview = false;
+      state.summaryExpanded = false;
+      state.openDisclosure = null;
       const [guide, frameData] = await Promise.all([
         window.wispApi.getGuide(guideId),
         window.wispApi.listGuideFrames(guideId).catch(() => ({ frames: [] })),
@@ -639,6 +1305,7 @@
   function setImportingUI(active, stage = "", pct = 0, msg = "") {
     $("btn-import").disabled = active;
     $("source-input").disabled = active;
+    $("import-profile-select").disabled = active;
     const panel = $("progress-panel");
     if (!active) {
       panel.classList.add("hidden");
@@ -658,13 +1325,15 @@
       $("source-input").focus();
       return;
     }
+    const selectedImportProfile = $("import-profile-select").value || "auto";
+    state.importProfileId = selectedImportProfile;
     hideError();
     setImportingUI(true, "queued", 4, "正在启动备课任务...");
 
     try {
       const { job_id } = await window.wispApi.startImport({
         source: raw,
-        profile_id: state.selectedProfileId,
+        profile_id: selectedImportProfile,
         use_cookies: $("chk-cookies").checked,
       });
       state.activeJobId = job_id;
@@ -693,13 +1362,13 @@
           if (job.profile_created) {
             const profData = await window.wispApi.listProfiles();
             state.profiles = profData.profiles || [];
-            renderProfiles();
+            renderImportProfileSelect();
           }
           await refreshBookshelfOnly();
           if (job.guide_id) {
             await openGuide(job.guide_id);
           }
-          showToast(job.message || "备课完成！");
+          showToast(job.message || "备课完成");
         } else {
           setImportingUI(false);
           showError(job.error || "备课失败，请检查链接或网络。");
@@ -712,6 +1381,9 @@
     }, 600);
   }
 
+  /* ============================================================
+     Gateway Status, Houdini Playground & Model Settings Modal
+     ============================================================ */
   function normalizeBaseUrl(url) {
     return String(url || "").trim().replace(/\/+$/, "");
   }
@@ -816,7 +1488,7 @@
       state.houdiniDetailExpanded = false;
       box.classList.add("hidden");
     } else {
-      txt.textContent = data.message || "一键打开空白 Houdini 并挂只读桥";
+      txt.textContent = data.message || "一键打开空白 Houdini 并挂载只读桥";
       btn.disabled = false;
       btnLabel.textContent = "启动 Houdini 练习场";
       state.houdiniDetailExpanded = false;
@@ -843,7 +1515,7 @@
         if (info.status !== "starting") {
           stopHoudiniPolling();
           if (info.status === "connected") {
-            showToast("Houdini 只读桥已就绪！");
+            showToast("Houdini 只读桥已就绪");
           } else if (info.status === "existing_unbridged") {
             state.houdiniDetailExpanded = true;
             renderHoudiniCard(info);
@@ -1116,7 +1788,10 @@
     try {
       const res = await window.wispApi.clearModelKey(baseUrl);
       $("ms-api-key").value = "";
-      if (state.modelSettings && normalizeBaseUrl(state.modelSettings.base_url) === normalizeBaseUrl(baseUrl)) {
+      if (
+        state.modelSettings &&
+        normalizeBaseUrl(state.modelSettings.base_url) === normalizeBaseUrl(baseUrl)
+      ) {
         state.modelSettings = {
           ...state.modelSettings,
           ...(res && typeof res === "object" ? res : {}),
@@ -1201,10 +1876,16 @@
     }
   }
 
+  /* ============================================================
+     Event Bindings & Init
+     ============================================================ */
   function bindEvents() {
     $("btn-import").addEventListener("click", startImportFlow);
     $("source-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") startImportFlow();
+    });
+    $("import-profile-select").addEventListener("change", (e) => {
+      state.importProfileId = e.target.value || "auto";
     });
     $("btn-close-error").addEventListener("click", hideError);
 
@@ -1236,7 +1917,7 @@
       if (!state.currentGuide) return;
       try {
         await window.wispApi.launchWisp(state.currentGuide.id, 1);
-        showToast("✨ 小光灵已起飞！可按 Alt+←/→ 切步、Alt+R 照亮、按住 Alt+S 聚光灯");
+        showToast("悬浮跟练已启动：Alt+←/→ 切步，Alt+R 照亮目标，按住 Alt+S 聚光灯");
       } catch (err) {
         showError(err.message);
       }
@@ -1245,7 +1926,7 @@
     $("btn-review-guide").addEventListener("click", async () => {
       if (!state.currentGuide || state.activeJobId) return;
       hideError();
-      setImportingUI(true, "reviewing", 10, "正在召唤二号质检官交叉复检并精准补拍...");
+      setImportingUI(true, "reviewing", 10, "正在启动交叉复检与高清补拍...");
       try {
         const { job_id } = await window.wispApi.reviewGuide(state.currentGuide.id);
         state.activeJobId = job_id;
@@ -1260,6 +1941,15 @@
       state.onlyReview = !state.onlyReview;
       renderGuideView();
     });
+
+    $("btn-toggle-summary").addEventListener("click", () => {
+      state.summaryExpanded = !state.summaryExpanded;
+      renderGuideView();
+    });
+
+    $("btn-disc-prereqs").addEventListener("click", () => toggleDisclosure("prereqs"));
+    $("btn-disc-warnings").addEventListener("click", () => toggleDisclosure("warnings"));
+    $("btn-disc-audit").addEventListener("click", () => toggleDisclosure("audit"));
 
     $("btn-delete-guide").addEventListener("click", async () => {
       if (!state.currentGuide) return;
@@ -1351,11 +2041,12 @@
         window.wispApi.listGuides(),
       ]);
       state.profiles = profData.profiles || [];
-      state.selectedProfileId = "auto";
-      applyProfileAccent("auto");
-      renderProfiles();
+      state.bookshelfFilterProfileId = "all";
+      state.importProfileId = "auto";
+      renderImportProfileSelect();
 
       state.guides = guideData.guides || [];
+      renderProfileFilterPills();
       renderBookshelf();
       if (state.guides.length) {
         await openGuide(state.guides[0].id);

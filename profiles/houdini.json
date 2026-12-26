@@ -27,5 +27,146 @@
     "创建 SOP/DOP/VOP/LOP 节点统一标注为 quick_search（通过 Tab 菜单搜索节点名，如 scatter、copytopoints、attribwrangle）。",
     "务必写清节点上下游连线端口（如输入口 0 接几何体，输入口 1 接目标点）以及蓝灯（Display Flag）位置。",
     "若出现 VEX 代码或通道表达式（如 @P.y、chf()），完整抄录在 params 或 instruction 中，看不清时必须标记 needs_review。"
+  ],
+  "panel_rois": {
+    "scene_view": [0.0, 0.08, 0.56, 0.90],
+    "scene_left_toolbar": [0.0, 0.12, 0.045, 0.88],
+    "scene_right_display_bar": [0.52, 0.12, 0.56, 0.88],
+    "scene_top_bar": [0.0, 0.08, 0.56, 0.13],
+    "shelf_bar": [0.0, 0.025, 1.0, 0.085],
+    "network_view": [0.56, 0.50, 1.0, 0.92],
+    "parameters": [0.56, 0.08, 1.0, 0.50],
+    "timeline": [0.0, 0.92, 1.0, 1.0]
+  },
+  "node_type_aliases": {
+    "xform": ["transform"],
+    "geo": ["geometry"],
+    "attribwrangle": ["attributewrangle", "attribute wrangle"],
+    "copytopoints": ["copy to points"],
+    "polybevel": ["poly bevel"]
+  },
+  "parm_aliases": {
+    "xform": {
+      "scale_vec": ["s"],
+      "scale_uniform": ["scale"]
+    },
+    "global": {
+      "translate": ["t"],
+      "rotate": ["r"],
+      "scale": ["s"],
+      "radius": ["rad"]
+    }
+  },
+  "ui_targets": [
+    {
+      "target_id": "houdini.scene.show_handle",
+      "canonical_name": "Show Handle",
+      "aliases": ["变换手柄工具", "Show Handle", "Handle Tool", "Transform Handle", "显示手柄"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "红色三轴坐标手柄图标（位于 Pose 人物图标下方、磁铁吸附图标上方）",
+      "shortcut_fallback": "Enter",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.select_tool",
+      "canonical_name": "Select",
+      "aliases": ["选择工具", "Select", "Select Tool"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "鼠标箭头选择图标（位于 Scene View 左侧垂直工具栏上段）",
+      "shortcut_fallback": "S",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.move_tool",
+      "canonical_name": "Move",
+      "aliases": ["移动工具", "Move", "Move Tool", "Translate Tool"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "十字箭头移动图标（位于 Select 下方）",
+      "shortcut_fallback": "T",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.rotate_tool",
+      "canonical_name": "Rotate",
+      "aliases": ["旋转工具", "Rotate", "Rotate Tool"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "环形箭头旋转图标（位于 Move 下方）",
+      "shortcut_fallback": "R",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.scale_tool",
+      "canonical_name": "Scale",
+      "aliases": ["缩放工具", "Scale", "Scale Tool"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "方框缩放图标（位于 Rotate 下方）",
+      "shortcut_fallback": "E",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.pose_tool",
+      "canonical_name": "Pose",
+      "aliases": ["Pose", "Pose Tool", "姿态工具"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "人物骨架图标（位于 Scale 下方、Show Handle 上方）",
+      "shortcut_fallback": "Ctrl+R",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.view_tool",
+      "canonical_name": "View",
+      "aliases": ["视图工具", "View", "View Tool", "Camera Tool"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_left_toolbar",
+      "visual_hint": "摄像机视角图标（位于 Scene View 左侧垂直工具栏最顶部）",
+      "shortcut_fallback": "Esc",
+      "expand_entry": "scene_left_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_selection_bar"}
+    },
+    {
+      "target_id": "houdini.scene.display_grid",
+      "canonical_name": "Display Reference Plane",
+      "aliases": ["参考网格", "Construction Plane", "Grid", "Reference Plane", "显示网格"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_right_display_bar",
+      "visual_hint": "网格平面图标（位于 Scene View 右侧显示选项栏顶部）",
+      "shortcut_fallback": "",
+      "expand_entry": "scene_right_stowbar",
+      "verify_state": {"scene_viewer_bar": "show_display_bar"}
+    },
+    {
+      "target_id": "houdini.scene.ghost_other_objects",
+      "canonical_name": "Ghost Other Objects",
+      "aliases": ["Ghost Other Objects", "幽灵显示", "Show All Objects", "Hide Other Objects"],
+      "panel": "Scene View",
+      "toolbar_region": "scene_top_bar",
+      "visual_hint": "Scene View 右上角物体显示模式切换图标（幽灵显示/显示全部/隐藏其他）",
+      "shortcut_fallback": "",
+      "expand_entry": "",
+      "verify_state": {}
+    },
+    {
+      "target_id": "houdini.network.context_bar",
+      "canonical_name": "Network Path Bar",
+      "aliases": ["obj", "网络路径", "Network Path", "Context Bar", "/obj"],
+      "panel": "Network View",
+      "toolbar_region": "network_view",
+      "visual_hint": "Network View 顶部的层级路径导航栏（显示 /obj 或 /obj/geo1）",
+      "shortcut_fallback": "U",
+      "expand_entry": "",
+      "verify_state": {}
+    }
   ]
 }

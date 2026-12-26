@@ -69,19 +69,113 @@ def normalize_node_type(raw: str) -> str:
     return text.lower()
 
 
-def _node_type_matches(actual: str, expected: str) -> bool:
+_NODE_TYPE_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"xform", "transform"}),
+    frozenset({"geo", "geometry"}),
+    frozenset({"attribwrangle", "attributewrangle", "attribute wrangle"}),
+    frozenset({"copytopoints", "copy to points"}),
+    frozenset({"polybevel", "poly bevel"}),
+    frozenset({"cam", "camera"}),
+    frozenset({"hlight", "light"}),
+)
+
+
+def _build_node_type_canonical_map() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for group in _NODE_TYPE_ALIAS_GROUPS:
+        canonical = sorted(group, key=lambda s: (len(s), s))[0]
+        for alias in group:
+            mapping[alias] = canonical
+            compact = alias.replace(" ", "").replace("_", "")
+            mapping[compact] = canonical
+    return mapping
+
+
+_NODE_TYPE_CANONICAL = _build_node_type_canonical_map()
+
+_PARM_ALIASES_BY_NODE: dict[str, dict[str, tuple[str, ...]]] = {
+    "xform": {
+        "scale_vec": ("s",),
+        "scale_uniform": ("scale",),
+        "scale": ("s",),
+    },
+}
+_GLOBAL_PARM_ALIASES: dict[str, tuple[str, ...]] = {
+    "translate": ("t",),
+    "rotate": ("r",),
+    "scale": ("s",),
+    "radius": ("rad",),
+}
+_TUPLE_SUFFIX_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("x", "y", "z", "w"),
+    ("r", "g", "b", "a"),
+    ("1", "2", "3", "4"),
+)
+_BRIDGE_NOT_CONNECTED_HINTS: tuple[str, ...] = (
+    "connection refused",
+    "unreachable",
+    "not connected",
+    "not running",
+    "winerror 10061",
+    "econnrefused",
+    "failed to spawn",
+    "not available",
+    "未连接",
+    "未启动",
+)
+
+
+def _canonical_node_type(norm: str) -> str:
+    if not norm:
+        return ""
+    if norm in _NODE_TYPE_CANONICAL:
+        return _NODE_TYPE_CANONICAL[norm]
+    compact = norm.replace(" ", "").replace("_", "")
+    if compact in _NODE_TYPE_CANONICAL:
+        return _NODE_TYPE_CANONICAL[compact]
+    return norm
+
+
+def _node_type_matches(actual: str, expected: str, actual_type_label: str = "") -> bool:
     norm_a = normalize_node_type(actual)
     norm_e = normalize_node_type(expected)
-    if not norm_a or not norm_e:
+    if not norm_e:
         return False
-    if norm_a == norm_e:
+
+    def _pair_matches(cand: str, exp: str) -> bool:
+        if not cand:
+            return False
+        if cand == exp:
+            return True
+        if "::" in cand and "::" not in exp:
+            if cand.split("::")[-1] == exp:
+                return True
+            cand = cand.split("::")[-1]
+        elif "::" in exp and "::" not in cand:
+            if exp.split("::")[-1] == cand:
+                return True
+            exp = exp.split("::")[-1]
+        if _canonical_node_type(cand) == _canonical_node_type(exp):
+            return True
+        if cand.replace(" ", "").replace("_", "") == exp.replace(" ", "").replace("_", ""):
+            return True
+        return False
+
+    if _pair_matches(norm_a, norm_e):
         return True
-    # Handle namespaced types like labs::quickmaterial matching quickmaterial
-    if "::" in norm_a and "::" not in norm_e:
-        return norm_a.split("::")[-1] == norm_e
-    if "::" in norm_e and "::" not in norm_a:
-        return norm_e.split("::")[-1] == norm_a
+    if actual_type_label:
+        norm_lbl = normalize_node_type(actual_type_label)
+        if _pair_matches(norm_lbl, norm_e):
+            return True
     return False
+
+
+def _node_matches_type(node: dict[str, Any], expected: str) -> bool:
+    return _node_type_matches(
+        str(node.get("raw_type") or ""),
+        expected,
+        str(node.get("type_label") or ""),
+    )
 
 
 def _sanitize_text(value: Any, max_len: int = 160) -> str:
@@ -193,34 +287,170 @@ def _extract_node_params(node: dict[str, Any]) -> tuple[dict[str, Any], dict[str
     return values, meta
 
 
+def _try_aggregate_tuple(
+    values: dict[str, Any],
+    meta: dict[str, dict[str, Any]],
+    lower_map: dict[str, str],
+    base_name: str,
+) -> tuple[bool, Any, dict[str, Any]]:
+    """Resolve a multi-component ParmTuple from either an explicit tuple entry or scalar components."""
+    base_low = (base_name or "").strip().lower()
+    if not base_low:
+        return False, None, {}
+
+    if base_low in lower_map:
+        real_k = lower_map[base_low]
+        val = values[real_k]
+        m = meta.get(real_k, {})
+        if m.get("is_tuple") is True or isinstance(val, (list, tuple)):
+            return True, list(val) if isinstance(val, tuple) else val, m
+
+    # Aggregate by explicit `tuple_name` metadata emitted by the bridge
+    by_tuple_name = [
+        k
+        for k, m in meta.items()
+        if isinstance(m, dict)
+        and str(m.get("tuple_name") or "").strip().lower() == base_low
+        and not m.get("is_tuple")
+        and k in values
+    ]
+    if len(by_tuple_name) >= 2:
+        combined_meta = {
+            "is_tuple": True,
+            "components": by_tuple_name,
+            "is_default": all(bool(meta.get(k, {}).get("is_default", True)) for k in by_tuple_name),
+            "label": str(meta.get(by_tuple_name[0], {}).get("label", "")),
+        }
+        return True, [values[k] for k in by_tuple_name], combined_meta
+
+    # Legacy snapshots: aggregate scalar components by standard Houdini suffixes (x/y/z, r/g/b, 1/2/3)
+    for group in _TUPLE_SUFFIX_GROUPS:
+        matched_keys = [lower_map[f"{base_low}{suf}"] for suf in group if f"{base_low}{suf}" in lower_map]
+        if len(matched_keys) >= 2 or (len(matched_keys) == 1 and base_low not in lower_map):
+            combined_meta = {
+                "is_tuple": True,
+                "components": matched_keys,
+                "is_default": all(bool(meta.get(k, {}).get("is_default", True)) for k in matched_keys),
+                "label": str(meta.get(matched_keys[0], {}).get("label", "")),
+            }
+            return True, [values[k] for k in matched_keys], combined_meta
+
+    return False, None, {}
+
+
 def _lookup_param(
     values: dict[str, Any],
     meta: dict[str, dict[str, Any]],
     parm_name: str,
     label: str = "",
+    expected: Any = None,
+    node_type: str = "",
 ) -> tuple[bool, Any, dict[str, Any]]:
-    """Lookup parameter by exact name, case-insensitive name, or display label."""
-    candidates = [parm_name]
-    if label:
-        candidates.append(label)
-
-    for cand in candidates:
-        if cand and cand in values:
-            return True, values[cand], meta.get(cand, {})
-
+    """Lookup parameter with tuple aggregation, Scale vs Uniform Scale disambiguation, and aliases."""
     lower_map = {k.lower(): k for k in values}
-    for cand in candidates:
-        low = (cand or "").strip().lower()
-        if low and low in lower_map:
-            real_k = lower_map[low]
+    pname_low = (parm_name or "").strip().lower()
+    label_low = (label or "").strip().lower()
+    expects_vector = isinstance(expected, (list, tuple))
+    canon_nt = _canonical_node_type(normalize_node_type(node_type))
+
+    def _alias_candidates(key_low: str) -> list[str]:
+        out: list[str] = []
+        if canon_nt in _PARM_ALIASES_BY_NODE:
+            for a in _PARM_ALIASES_BY_NODE[canon_nt].get(key_low, ()):
+                if a not in out:
+                    out.append(a)
+        for a in _GLOBAL_PARM_ALIASES.get(key_low, ()):
+            if a not in out:
+                out.append(a)
+        return out
+
+    # 1. Disambiguate 3-axis Scale ('s') vs scalar Uniform Scale ('scale')
+    if pname_low in ("scale", "s", "scale_vec") and (expects_vector or label_low == "scale"):
+        if pname_low == "s" or pname_low == "scale_vec":
+            ok_s, val_s, meta_s = _try_aggregate_tuple(values, meta, lower_map, "s")
+            if ok_s:
+                return True, val_s, meta_s
+        else:
+            # Caller passed parm='scale' with vector expected or label='Scale'
+            direct_k = lower_map.get("scale")
+            direct_is_scalar_uniform = (
+                direct_k is not None
+                and not isinstance(values[direct_k], (list, tuple))
+                and not meta.get(direct_k, {}).get("is_tuple")
+                and (
+                    expects_vector
+                    or str(meta.get(direct_k, {}).get("label") or "").strip().lower() == "uniform scale"
+                )
+            )
+            if direct_k is None or direct_is_scalar_uniform:
+                ok_s, val_s, meta_s = _try_aggregate_tuple(values, meta, lower_map, "s")
+                if ok_s:
+                    return True, val_s, meta_s
+
+    # 2. When expecting a vector/tuple, prefer tuple resolution on parm_name and its aliases
+    if expects_vector:
+        ok_t, val_t, meta_t = _try_aggregate_tuple(values, meta, lower_map, parm_name)
+        if ok_t:
+            return True, val_t, meta_t
+        for alias in _alias_candidates(pname_low):
+            ok_a, val_a, meta_a = _try_aggregate_tuple(values, meta, lower_map, alias)
+            if ok_a:
+                return True, val_a, meta_a
+
+    # 3. Direct exact / case-insensitive lookup on parm_name
+    if parm_name and parm_name in values:
+        return True, values[parm_name], meta.get(parm_name, {})
+    if pname_low and pname_low in lower_map:
+        real_k = lower_map[pname_low]
+        return True, values[real_k], meta.get(real_k, {})
+
+    # 4. Multi-component ParmTuple aggregation on parm_name (e.g. 'color' -> colorr/colorg/colorb)
+    ok_t, val_t, meta_t = _try_aggregate_tuple(values, meta, lower_map, parm_name)
+    if ok_t:
+        return True, val_t, meta_t
+
+    # 5. Alias lookup (node-specific then global)
+    for alias in _alias_candidates(pname_low):
+        ok_a, val_a, meta_a = _try_aggregate_tuple(values, meta, lower_map, alias)
+        if ok_a:
+            return True, val_a, meta_a
+        if alias in lower_map:
+            real_k = lower_map[alias]
             return True, values[real_k], meta.get(real_k, {})
 
-    # Fallback: match against metadata's `label` field
-    if label:
-        low_lbl = label.strip().lower()
-        for k, m in meta.items():
-            if str(m.get("label", "")).strip().lower() == low_lbl:
-                return True, values.get(k), m
+    # 6. Direct lookup by label in values
+    if label and label in values:
+        return True, values[label], meta.get(label, {})
+    if label_low and label_low in lower_map:
+        real_k = lower_map[label_low]
+        return True, values[real_k], meta.get(real_k, {})
+
+    # 7. Fallback: match against metadata's `label` field (preferring tuple / aggregating siblings)
+    if label_low:
+        matching_keys = [
+            k
+            for k, m in meta.items()
+            if isinstance(m, dict) and str(m.get("label", "")).strip().lower() == label_low and k in values
+        ]
+        if matching_keys:
+            for k in matching_keys:
+                if meta.get(k, {}).get("is_tuple") is True or isinstance(values[k], (list, tuple)):
+                    return True, values[k], meta.get(k, {})
+            if len(matching_keys) >= 2:
+                combined_meta = {
+                    "is_tuple": True,
+                    "components": matching_keys,
+                    "is_default": all(bool(meta.get(k, {}).get("is_default", True)) for k in matching_keys),
+                    "label": str(meta.get(matching_keys[0], {}).get("label", "")),
+                }
+                return True, [values[k] for k in matching_keys], combined_meta
+            k0 = matching_keys[0]
+            tname0 = str(meta.get(k0, {}).get("tuple_name") or "").strip()
+            if tname0 and tname0.lower() != k0.lower() and pname_low != k0.lower():
+                ok_t0, val_t0, meta_t0 = _try_aggregate_tuple(values, meta, lower_map, tname0)
+                if ok_t0:
+                    return True, val_t0, meta_t0
+            return True, values[k0], meta.get(k0, {})
 
     return False, None, {}
 
@@ -257,6 +487,7 @@ def _extract_nodes(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for n in raw_list:
         ntype = str(n.get("type") or n.get("type_name") or n.get("node_type") or "").strip()
+        type_label = str(n.get("type_label") or "").strip()
         name = str(n.get("name") or "").strip()
         values, meta = _extract_node_params(n)
         errors = [str(e).strip() for e in (n.get("errors") or []) if str(e).strip()]
@@ -268,6 +499,7 @@ def _extract_nodes(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 "name": name,
                 "raw_type": ntype,
                 "norm_type": normalize_node_type(ntype),
+                "type_label": type_label,
                 "is_display": is_display,
                 "is_bypassed": is_bypassed,
                 "errors": errors,
@@ -448,6 +680,8 @@ def _evaluate_param_op(
     Returns (passed_or_none_if_inconclusive, detail_reason).
     """
     norm_op = (op or "eq").strip().lower()
+    if norm_op in ("equals", "==", "equal"):
+        norm_op = "eq"
 
     if norm_op == "truthy":
         ok = _to_bool(actual)
@@ -467,6 +701,20 @@ def _evaluate_param_op(
 
     if norm_op == "changed":
         if before_found:
+            if isinstance(before_val, (list, tuple)) and isinstance(actual, (list, tuple)):
+                if len(before_val) != len(actual):
+                    return True, ""
+                changed = False
+                for bv, av in zip(before_val, actual):
+                    bn, an = _to_float(bv), _to_float(av)
+                    if bn is not None and an is not None:
+                        if abs(an - bn) > 1e-9:
+                            changed = True
+                            break
+                    elif str(av).strip() != str(bv).strip():
+                        changed = True
+                        break
+                return changed, "" if changed else f"参数未发生变化（仍为 {actual!r}）"
             b_num, a_num = _to_float(before_val), _to_float(actual)
             if b_num is not None and a_num is not None:
                 ok = abs(a_num - b_num) > 1e-9
@@ -477,6 +725,27 @@ def _evaluate_param_op(
             ok = not bool(parm_meta.get("is_default"))
             return ok, "" if ok else f"参数仍为默认值（{actual!r}）"
         return None, "缺少步骤前快照，无法确认该参数是否发生变化"
+
+    # Component-wise comparison when expected is a list/tuple (e.g. Scale [1, 0.3, 1], Color [0, 0.175, 1])
+    if isinstance(expected, (list, tuple)) and norm_op in ("eq", "approx"):
+        if not isinstance(actual, (list, tuple)):
+            return False, f"预期向量 {list(expected)!r}，当前为 {actual!r}"
+        if len(actual) != len(expected):
+            return False, f"预期 {len(expected)} 维参数 {list(expected)!r}，当前为 {list(actual)!r}"
+        for idx, (a_item, e_item) in enumerate(zip(actual, expected)):
+            ai_num = _to_float(a_item)
+            ei_num = _to_float(e_item)
+            if ai_num is not None and ei_num is not None:
+                if norm_op == "approx":
+                    tol = float(tolerance) if tolerance is not None else max(1e-4, abs(ei_num) * 0.05)
+                else:
+                    tol = float(tolerance) if tolerance is not None else 1e-6
+                if abs(ai_num - ei_num) > tol:
+                    return False, f"预期 {list(expected)!r}，当前为 {list(actual)!r}（第 {idx + 1} 分量不匹配）"
+            else:
+                if str(a_item).strip().lower() != str(e_item).strip().lower():
+                    return False, f"预期 {list(expected)!r}，当前为 {list(actual)!r}（第 {idx + 1} 分量不匹配）"
+        return True, ""
 
     a_num = _to_float(actual)
     e_num = _to_float(expected)
@@ -510,6 +779,24 @@ def _evaluate_param_op(
     if isinstance(expected, bool):
         ok = _to_bool(actual) is expected
         return ok, "" if ok else f"预期 {expected}，当前为 {actual!r}"
+    if isinstance(expected, str):
+        exp_low = expected.strip().lower()
+        if str(actual).strip().lower() == exp_low:
+            return True, ""
+        menu_token = str(parm_meta.get("menu_token") or "").strip()
+        menu_label = str(parm_meta.get("menu_label") or "").strip()
+        if menu_token and menu_token.lower() == exp_low:
+            return True, ""
+        if menu_label and menu_label.lower() == exp_low:
+            return True, ""
+        if a_num is not None and e_num is not None:
+            tol = float(tolerance) if tolerance is not None else 1e-6
+            if abs(a_num - e_num) <= tol:
+                return True, ""
+        if menu_token or menu_label:
+            menu_desc = " / ".join(x for x in (menu_token, menu_label) if x)
+            return False, f"预期 {expected!r}，当前为 {actual!r}（{menu_desc}）"
+        return False, f"预期 {expected!r}，当前为 {actual!r}"
     if a_num is not None and e_num is not None:
         tol = float(tolerance) if tolerance is not None else 1e-6
         ok = abs(a_num - e_num) <= tol
@@ -602,28 +889,30 @@ def _build_local_explanation(
     return "\n".join(parts)
 
 
+def _classify_bridge_error(after_snapshot: dict[str, Any] | None) -> tuple[str, str]:
+    """Classify unavailable snapshot into ('not_connected' | 'read_failed', sanitized_err)."""
+    if not isinstance(after_snapshot, dict):
+        return "not_connected", ""
+    explicit_kind = str(after_snapshot.get("error_kind") or "").strip().lower()
+    raw_err = _sanitize_text(after_snapshot.get("error") or after_snapshot.get("message") or "", max_len=120)
+    if explicit_kind in ("not_connected", "read_failed"):
+        return explicit_kind, raw_err
+    if not raw_err:
+        return "not_connected", ""
+    low_err = raw_err.lower()
+    if any(hint in low_err for hint in _BRIDGE_NOT_CONNECTED_HINTS):
+        return "not_connected", raw_err
+    return "read_failed", raw_err
+
+
 def check_step(
     step: GuideStep,
     before_snapshot: dict[str, Any] | None,
     after_snapshot: dict[str, Any] | None,
 ) -> StepCheckResult:
     """Deterministically verify a GuideStep against before/after read-only scene snapshots."""
-    # 0. Guard: snapshot unavailable or bridge disconnected
-    if not isinstance(after_snapshot, dict) or not after_snapshot.get("ok"):
-        raw_err = ""
-        if isinstance(after_snapshot, dict):
-            raw_err = _sanitize_text(after_snapshot.get("error") or after_snapshot.get("message") or "", max_len=120)
-        reason = f"未连接到 Houdini 只读桥（{raw_err}）" if raw_err else "未连接到 Houdini 只读桥，无法读取当前场景状态"
-        issues = [{"category": "bridge_unavailable", "severity": "info", "message": reason}]
-        return StepCheckResult(
-            status="inconclusive",
-            headline="无法自动判断：未获取到 Houdini 场景状态",
-            passed_items=[],
-            issues=issues,
-            local_explanation=_build_local_explanation(step, "inconclusive", [], issues),
-            minimal_diff_payload=_build_minimal_diff_payload(step, "inconclusive", [], issues),
-        )
-
+    # 0a. Check verifiable expectations FIRST so steps without structured expectations
+    # never falsely blame bridge connectivity.
     expected_state = step.expected_state if isinstance(step.expected_state, dict) else {}
     if not _has_verifiable_expectations(expected_state):
         reason = "当前步骤没有可自动核验的结构化预期，仅作参考"
@@ -631,6 +920,40 @@ def check_step(
         return StepCheckResult(
             status="inconclusive",
             headline="无法自动判断：当前步骤缺少可核验条件",
+            passed_items=[],
+            issues=issues,
+            local_explanation=_build_local_explanation(step, "inconclusive", [], issues),
+            minimal_diff_payload=_build_minimal_diff_payload(step, "inconclusive", [], issues),
+        )
+
+    # 0b. Guard: snapshot unavailable, bridge disconnected, or bridge read failed
+    if not isinstance(after_snapshot, dict) or not after_snapshot.get("ok"):
+        error_kind, raw_err = _classify_bridge_error(after_snapshot)
+        if error_kind == "read_failed":
+            reason = (
+                f"Houdini 只读桥读取当前场景失败（{raw_err}）"
+                if raw_err
+                else "Houdini 只读桥读取当前场景状态失败"
+            )
+            headline = "无法自动判断：读取 Houdini 场景状态失败"
+        else:
+            reason = (
+                f"未连接到 Houdini 只读桥（{raw_err}）"
+                if raw_err
+                else "未连接到 Houdini 只读桥，无法读取当前场景状态"
+            )
+            headline = "无法自动判断：未获取到 Houdini 场景状态"
+        issues = [
+            {
+                "category": "bridge_unavailable",
+                "error_kind": error_kind,
+                "severity": "info",
+                "message": reason,
+            }
+        ]
+        return StepCheckResult(
+            status="inconclusive",
+            headline=headline,
             passed_items=[],
             issues=issues,
             local_explanation=_build_local_explanation(step, "inconclusive", [], issues),
@@ -684,6 +1007,23 @@ def check_step(
     passed_items: list[str] = []
     issues: list[dict[str, Any]] = []
 
+    requires_scene_nodes = bool(
+        req_node_types
+        or req_connections
+        or req_display_type
+        or any(str(p.get("node_type") or "").strip() for p in req_params)
+    )
+    is_empty_scene = len(after_nodes) == 0 and requires_scene_nodes
+    if is_empty_scene:
+        issues.append(
+            {
+                "category": "empty_scene",
+                "severity": "error",
+                "expected_node_types": [normalize_node_type(t) for t in req_node_types],
+                "message": "当前 Houdini 场景为空，尚未创建本步所需的节点",
+            }
+        )
+
     has_warning_or_error = False
     has_wrong_connection = False
     has_disconnected = False
@@ -700,7 +1040,7 @@ def check_step(
         alt_types = [str(t).strip() for t in (alt.get("node_types") or []) if str(t).strip()]
         if not alt_types:
             continue
-        if all(any(_node_type_matches(n["raw_type"], at) for n in after_nodes) for at in alt_types):
+        if all(any(_node_matches_type(n, at) for n in after_nodes) for at in alt_types):
             matched_alternatives.append(
                 {
                     "node_types": alt_types,
@@ -725,7 +1065,7 @@ def check_step(
         n
         for n in after_nodes
         if (n["name"] and n["name"] in selected_names)
-        or any(_node_type_matches(n["raw_type"], rt) for rt in relevant_types)
+        or any(_node_matches_type(n, rt) for rt in relevant_types)
     ]
     for node in relevant_nodes:
         if node["errors"]:
@@ -756,7 +1096,7 @@ def check_step(
     # 2. Check required.node_types (honoring alternatives!)
     substituted_types: set[str] = set()
     for req_type in req_node_types:
-        if any(_node_type_matches(n["raw_type"], req_type) for n in after_nodes):
+        if any(_node_matches_type(n, req_type) for n in after_nodes):
             passed_items.append(f"已创建节点 {normalize_node_type(req_type)}")
         else:
             alt = _find_alternative_for(req_type)
@@ -800,7 +1140,7 @@ def check_step(
         exp_from_out = conn_rule.get("from_output")
         exp_from_out_int = int(exp_from_out) if exp_from_out is not None else None
 
-        target_nodes = [n for n in after_nodes if _node_type_matches(n["raw_type"], to_type)]
+        target_nodes = [n for n in after_nodes if _node_matches_type(n, to_type)]
         if not target_nodes:
             has_disconnected = True
             issues.append(
@@ -905,7 +1245,10 @@ def check_step(
     # 4. Check required.display_node_type (blue Display Flag)
     if req_display_type and normalize_node_type(req_display_type) not in substituted_types:
         display_types = _extract_display_node_types(after_snapshot, after_nodes)
-        if any(_node_type_matches(dt, req_display_type) for dt in display_types):
+        display_matched = any(_node_matches_type(n, req_display_type) for n in after_nodes if n["is_display"]) or any(
+            _node_type_matches(dt, req_display_type) for dt in display_types
+        )
+        if display_matched:
             passed_items.append(f"蓝灯（Display Flag）已切到 {req_display_type}")
         else:
             alt = _find_alternative_for(req_display_type)
@@ -941,7 +1284,7 @@ def check_step(
             continue
 
         cand_nodes = (
-            [n for n in after_nodes if _node_type_matches(n["raw_type"], node_type)]
+            [n for n in after_nodes if _node_matches_type(n, node_type)]
             if node_type
             else after_nodes
         )
@@ -969,7 +1312,14 @@ def check_step(
         found_param_on_any = False
 
         for node in cand_nodes:
-            found, actual_val, pmeta = _lookup_param(node["params"], node["param_meta"], parm_name, label)
+            found, actual_val, pmeta = _lookup_param(
+                node["params"],
+                node["param_meta"],
+                parm_name,
+                label,
+                expected=expected_val,
+                node_type=node_type or node["raw_type"],
+            )
             if not found:
                 continue
             found_param_on_any = True
@@ -989,7 +1339,14 @@ def check_step(
                         None,
                     )
                 if b_node is not None:
-                    before_found, before_val, _ = _lookup_param(b_node["params"], b_node["param_meta"], parm_name, label)
+                    before_found, before_val, _ = _lookup_param(
+                        b_node["params"],
+                        b_node["param_meta"],
+                        parm_name,
+                        label,
+                        expected=expected_val,
+                        node_type=node_type or b_node["raw_type"],
+                    )
 
             ok, detail = _evaluate_param_op(op, actual_val, expected_val, tolerance, before_found, before_val, pmeta)
             if ok is True:
@@ -1061,14 +1418,21 @@ def check_step(
             continue
 
         cand_nodes = (
-            [n for n in after_nodes if _node_type_matches(n["raw_type"], node_type)]
+            [n for n in after_nodes if _node_matches_type(n, node_type)]
             if node_type
             else after_nodes
         )
         found = False
         actual_val: Any = None
         for node in cand_nodes:
-            f_ok, val, _ = _lookup_param(node["params"], node["param_meta"], parm_name, label)
+            f_ok, val, _ = _lookup_param(
+                node["params"],
+                node["param_meta"],
+                parm_name,
+                label,
+                expected=reference,
+                node_type=node_type or node["raw_type"],
+            )
             if f_ok:
                 found = True
                 actual_val = val
@@ -1084,7 +1448,21 @@ def check_step(
         deviated = False
         out_of_range = False
 
-        if a_num is not None:
+        if isinstance(actual_val, (list, tuple)) and isinstance(reference, (list, tuple)):
+            if len(actual_val) != len(reference):
+                deviated = True
+            else:
+                for av, rv in zip(actual_val, reference):
+                    an, rn = _to_float(av), _to_float(rv)
+                    if an is not None and rn is not None:
+                        tol = float(tolerance) if tolerance is not None else max(1e-4, abs(rn) * 0.05)
+                        if abs(an - rn) > tol:
+                            deviated = True
+                            break
+                    elif str(av).strip().lower() != str(rv).strip().lower():
+                        deviated = True
+                        break
+        elif a_num is not None:
             if min_num is not None and a_num < min_num:
                 deviated = True
                 out_of_range = True
@@ -1135,10 +1513,13 @@ def check_step(
         headline = "节点连线接错来源或端口"
     elif has_disconnected:
         status = "disconnected"
-        headline = "节点尚未接通或缺少上游连线"
+        headline = "当前场景为空，尚未创建必要节点" if is_empty_scene else "节点尚未接通或缺少上游连线"
     elif has_missing_param or has_missing_node:
         status = "missing_param"
-        headline = "缺少必要节点或必要参数设置" if has_missing_node else "遗漏了本步的必要参数或蓝灯设置"
+        if is_empty_scene:
+            headline = "当前场景为空，尚未创建必要节点"
+        else:
+            headline = "缺少必要节点或必要参数设置" if has_missing_node else "遗漏了本步的必要参数或蓝灯设置"
     elif has_inconclusive_param and not passed_items:
         status = "inconclusive"
         headline = "缺少步骤前基准快照，暂无法确认变化"
