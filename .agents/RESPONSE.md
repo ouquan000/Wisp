@@ -1,5 +1,87 @@
 # Neon 回信
 
+## 008 · 教学 JSON 规范未生效的只读分层调查（Wisp 发送边界 × WB 版本文档 × 四层归因）
+
+> **合规与边界声明**：本轮严格按 008 要求执行**只读调查，未修改任何业务代码、配置或网关，未安装/升级/启停网关，未调用任何在线模型，未做过滤机制探测或绕过，未读取密钥、网关配置、账号文件、私人日志、教程素材或真实请求正文**。同时严格修正 007 中将单次探针结果直接外推为“网关无条件丢弃 system”的表述，改为按四层归因与证据边界严谨区分。
+
+---
+
+### 一、Wisp 四个调用入口离线边界核查（纯合成样例 + 内存 Mock）`[实测]`
+
+完全离线、不加载 `work/model_settings.json` 与凭据库，使用合成占位运行时配置与极简纯色合成图，在 `httpx.Client.post(..., json=payload)` 发送边界拦截并核对结构断言（不输出任何请求正文或请求头）：
+
+| 调用入口 | 模态类型 | Endpoint | 顶层键 | `messages` 角色顺序 | `system` 断言 | `user.content` 结构 | `response_format` |
+|---|---|---|---|---|---|---|---|
+| `core/profile_auto.py` | 图文 `list` | `/chat/completions` | `messages`, `model`, `temperature` (0.1) | `["system", "user"]` | 非空 `str`（1,696 字） | `list[5]`：3 `text` + 2 `image_url`（全为 `data:image/jpeg;base64,`） | 未设置 |
+| `core/planner.py` | 图文 `list` | `/chat/completions` | `messages`, `model`, `temperature` (0.1) | `["system", "user"]` | 非空 `str`（3,504 字） | `list[7]`：4 `text` + 3 `image_url`（全为 `data:image/jpeg;base64,`） | 未设置 |
+| `core/reviewer.py`（有补拍帧） | 图文 `list` | `/chat/completions` | `messages`, `model`, `temperature` (0.1) | `["system", "user"]` | 非空 `str`（1,440 字） | `list[5]`：3 `text` + 2 `image_url`（全为 `data:image/jpeg;base64,`） | 未设置 |
+| `core/reviewer.py`（无补拍帧） | 单文本 `list` | `/chat/completions` | `messages`, `model`, `temperature` (0.1) | `["system", "user"]` | 非空 `str`（1,440 字） | `list[1]`：1 `text` + 0 `image_url`（**列表包装，非 `str`**） | 未设置 |
+| `core/tutor_advisor.py` | 纯文本 `str` | `/chat/completions` | `messages`, `model`, `temperature` (0.2) | `["system", "user"]` | 非空 `str`（554 字） | 非空 `str`（98 字） | 未设置 |
+
+- **纯文本 vs 图文区分**：仅 `tutor_advisor` 发送纯 `str` 的 `user.content`；`profile_auto`、`planner`、`reviewer`（有图）发送标准 `list[dict]`（`text` 与 `image_url` 交替）；`reviewer` 在无补拍帧时仍发送长度为 1 的 `[{"type": "text", ...}]` 列表而非 `str`。
+- **与 007 探针构造比对**：
+  - 007 纯文本探针（`messages=[system(str), user(str)]`, `temperature=0.1`）与 `tutor_advisor` 顶层及消息结构一致（仅 `temperature` 为 `0.1` vs `0.2`）；
+  - 007 图文探针（`messages=[system(str), user([text, image_url])]`, `temperature=0.1`）与 `profile_auto` / `planner` / `reviewer`（有图）结构一致（仅 `text`/`image_url` 块数量更多）；
+  - **未覆盖差异**：`reviewer`（无补拍帧）的单元素 `list` 形态未在 007 探针中单独测试。
+
+---
+
+### 二、本机 WB 版本确认与公开文档 / 发行说明核查
+
+#### 1. 本机 WB 非敏感版本信息
+- `[实测]` 8788 端口监听进程为 `node.exe`，`/healthz` 返回 `service: "workbuddy2api"`。
+- `[实测]` 从非敏感 Git 仓库元信息确认项目为 **`misakano7545/workbuddy2api-panel`**，当前版本标签 **`v2026.10.27.1727`**（提交 `5367e78`，2026-10-27）；目录未检出 `package.json`。
+- `[未验证]` 本机面板当前实际生效的 `prompt.mode` 配置及是否触发过降级窗口（严守边界未读取配置文件、未登录后台）。
+
+#### 2. 公开接口文档与发行说明调研 `[公开文档]`
+1. **`chat/completions` 对 `system` / `developer` 消息的支持与改写机制**：
+   - 该项目公开文档明确提供 **`prompt.mode`** 三种系统提示词模式：
+     - **`passthrough`**（默认）：透传客户端的 `system` / `developer` 消息；
+     - **`custom`**：**剥离/删除客户端发送的全部 `system` / `developer` 消息**，整段替换为网关内置默认提示词或用户指定的自定义提示词；
+     - **`append`**：保留客户端原 `system` 块并在其后追加网关提示词。
+   - **自动降级机制（`degradeGate`）**：在 `passthrough` 或 `append` 模式下，一旦请求触发上游内容审核拦截（如 400/403），网关会改用极简中性 `DEGRADED_PROMPT` 重试，并在降级窗口内（直至次日 00:00 CST）持续生效。此外，因上游接口校验首条消息须为 `system`，缺失时网关会自动补兜底 `system`，并包含针对常见客户端模板的指纹清洗逻辑（参见公开 issue `#187` 讨论）。
+2. **`chat/completions` 对图文内容（`image_url`）的支持范围**：
+   - 公开文档说明 `/v1/chat/completions` 支持 `image_url`（字符串、`{url}` 对象、公网 URL 及 `base64 data:` URL 归一化透传）；单次多图或大图 base64 体积膨胀可能触发 `413` 或上游 `11133`（模型不支持图片或参数拒收）。
+3. **后续版本相关更新与边界**：
+   - `[公开文档]` 后续版本（`v2026.11.29+` / `v2026.12`）增加了按 `(realm, 模型, prompt 模式, system/developer 原文, tools)` 哈希的抢救重放记忆，并优化了 `11133`/`413` 错误归类与缓存命中（参见 `#293`）。
+   - `[未验证]` `v2026.10.27.1727` 相对后续每个小版本针对 `system`/`image_url` 的逐条精确修复 Tag 映射（公开索引未提供完整逐行 Changelog）。
+
+**公开来源**：
+- https://github.com/misakano7545/workbuddy2api-panel
+- https://github.com/misakano7545/workbuddy2api-panel/releases
+- https://github.com/misakano7545/workbuddy2api-panel/issues/187
+- https://github.com/misakano7545/workbuddy2api-panel/issues/293
+
+---
+
+### 三、四层归因分析与证据边界
+
+| 归因层级 | 当前结论 | 依据说明 |
+|---|---|---|
+| **1. 请求构造层（Wisp 侧）** | **已排除漏发/错序 `system`** `[实测]` | 4 入口到 `httpx` 发送边界均严格发出非空 `messages=[system, user]` 且 `image_url` 合法；但均未传 `response_format`，且 `reviewer` 无图时发送单元素 `list`。 |
+| **2. 接口支持 / 网关策略层（WB 侧）** | **高度可疑但尚未实锤具体模式** `[公开文档][未验证]` | 公开文档证实 `workbuddy2api-panel` 确实存在按配置剥离/替换客户端 `system`（`prompt.mode=custom`）或触发 `degradeGate` 替换为 `DEGRADED_PROMPT` 的设计；但未读取本机配置与网关出站报文，**不能**凭 `HTTP 200` 或 007 单次合并成功直接认定必然在网关哪一步丢失。 |
+| **3. 模型未遵循格式层** | **存在并发语法毛刺证据** `[实测]` | 007 试跑 B 出现 `JSONDecodeError: line 48 col 29`，说明无 `response_format` 约束时模型自身输出 JSON 也可能发生语法错误或偏离 schema；长思考模型更易在无强约束时自由发挥键名。 |
+| **4. 本地解析回退层（Wisp 侧）** | **实锤放大了静默退化** `[源码判断]` | 当上游返回非预期 JSON 时，Wisp 4 处均未拦截而是静默回退：<br>- `core/profile_auto.py:145-153, 265-288`：缺 `mode` 或异常均 `continue`，最终静默回退 `ae`；<br>- `core/planner.py:259-269, 408-413, 620-627` 与 `core/models.py:100-149`：只要 `steps` 含任意缺键 dict，即自动填默认 `"步骤 1"` / `hint` / `00:00` 并补最近帧，落盘“1 步空步骤”；<br>- `core/reviewer.py:380-404, 490-499`：合法 JSON 缺 `score`/`coverage_note` 时静默兜底 `score=90` 与默认评语；<br>- `core/tutor_advisor.py:49-61, 161-183`：以 `summary or impact or suggestion` 判成功，命中单键即标 `source="ai"`。 |
+
+#### 现有证据能排除什么 vs 仍缺什么
+- **已排除 `[实测]`**：
+  1. Wisp 代码漏发 `system`、角色顺序错乱、或顶层必需字段缺失；
+  2. WB 网关与本机 Wisp 的鉴权连通性故障；
+  3. 网关完全不支持 `image_url` base64 输入（007 极简纯色合成图曾返回正确颜色，但多图/大图稳定性仍受上游限制）。
+- **仍缺失 `[未验证]`**：
+  1. **本机 WB 面板当前 `prompt.mode` 真实设置及是否处于 `degradeGate` 降级态**（未读配置/未登后台，需由用户本人打开 WB 面板确认）；
+  2. **网关入站→出站上游的真实转发报文**（客户端无法直接观测黑盒内部，因此单凭 `HTTP 200` 或 007 单次 `user` 合并成功，均不足以作为“消息在网关侧如何传递”的充分证明）；
+  3. `reviewer` 无图单元素 `list` 在目标网关上的独立验证，以及多样本重复消融对照。
+
+---
+
+### 四、建议下一步（待用户与龙娘确认）
+
+1. **建议用户本人先在 WB 面板确认 1 项非代码配置**：登录桌面 WB 面板查看当前 **Prompt 模式（`prompt.mode`）** 是 `passthrough`、`append` 还是 `custom`（若为 `custom` 或曾触发降级，这会同时解释 Wisp 备课规范和用户日常角色扮演人设被替换的现象）。
+2. **Wisp 侧后续开发建议（等授权再动代码）**：无论 WB 面板配置如何，Wisp 的 **第 4 层本地解析回退** 确属明确缺陷（会把格式不符的响应静默落盘为 `ae`、`1 步默认空步`、`假 90 分`），建议后续优先加固解析校验与空步拦截；是否需要在 Wisp 侧增加“可选将系统指令并入 `user`”的兼容开关，待确认本机 WB 面板 `prompt.mode` 后由龙娘与用户拍板。
+
+---
+
 ## 007 · WB 网关闭环验收回信：直连打通，定位到 WB 忽略 `role: "system"` 阻塞级兼容问题
 
 > **合规声明**：本轮严格仅执行 WB 网关直连闭环验收与最小合成诊断；**未修改任何业务代码、未修改 `AGENTS.md`、未打新标签、未修改或启停 WB 网关、未读取或打印任何 API Key / Token、未将教程字幕/视频帧/步骤正文读入代理上下文、未手写或代造任何教程步骤**。实测产生的失效空产物 `guide.json` / `guide.md` / 补拍帧已清理，保留原有视频与字幕/关键帧缓存。
